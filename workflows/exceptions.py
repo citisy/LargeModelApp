@@ -186,5 +186,6 @@ class LLMParseException(_BaseException):
 
     def __init__(self, llm_result: str = None, reason='LLM response', **kwargs):
         super().__init__(**kwargs)
+        self.message += f' {reason}'
         if llm_result:
-            self.message += f' {reason}:\n{llm_result}'
+            self.message += f'\n{llm_result}'

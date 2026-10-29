@@ -27,4 +27,4 @@ class BaseErrResponse(BaseModel):
     task_id: str
     code: int
     message: str
-    data: dict = {}
+    # data: dict = {}

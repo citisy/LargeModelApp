@@ -1,4 +1,4 @@
-# basic
+## basic
 numpy
 pandas
 tqdm
@@ -8,19 +8,23 @@ requests
 opencv-python-headless
 Pillow
 packaging
+json_repair
 
-# server required
+## server required
 fastapi
 uvicorn
 jinja2
 
-# api request
-openai
-tritonclient[all]
+## sdk required
+# openai
+# tritonclient[all]
+# volcengine-python-sdk[ark]
+#dashscope
+#oss2
 
 ## lazy import
-# pymysql
-# redis
+#pymysql
+#redis
 # psycopg2-binary
 # pymilvus
 # pydub
@@ -37,5 +41,4 @@ tritonclient[all]
 # wandb
 # flask
 # gradio
-# volcengine-python-sdk[ark]
-# dashscope
+

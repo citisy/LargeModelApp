@@ -1,13 +1,17 @@
 import asyncio
+import json
 import os
+from typing import List
 
 import openai
+import requests
 
 from workflows import exceptions, skeletons, callbacks
-from .. import _callbacks, base
 import time
 from utils import converter, os_lib
 from pathlib import Path
+from urllib.parse import urlsplit
+import cv2
 
 
 class ChatClient(skeletons.RetryModule):
@@ -25,16 +29,15 @@ class ChatClient(skeletons.RetryModule):
         return AsyncOpenAI(**self.client_kwargs)
 
     def make_post_kwargs(self, sys=None, user=None, messages=None, post_kwargs=dict()):
-        messages = messages or [
-            {
-                "role": "system",
-                "content": sys,
-            },
-            {
-                "role": "user",
-                "content": user,
-            },
-        ]
+        if messages is None:
+            messages = []
+        if sys is not None:
+            messages.append({"role": "system", "content": sys})
+        if user is not None:
+            if isinstance(user, dict):
+                user = json.dumps(user, ensure_ascii=False)
+            messages.append({"role": "user", "content": user})
+
         if self.max_input_length and len(str(messages)) > self.max_input_length:
             raise exceptions.LLMInputOutOfLengthException(len(str(messages)), self.max_input_length)
 
@@ -93,7 +96,6 @@ class ChatClient(skeletons.RetryModule):
     def request(
             self,
             sys=None, user=None, messages=None,
-            return_content=True, return_collection=False,
             **post_kwargs
     ):
         t1 = time.time()
@@ -101,16 +103,14 @@ class ChatClient(skeletons.RetryModule):
         post_result = asyncio.run(self.run(**post_kwargs))
         t2 = time.time()
 
-        if return_content:
-            results = post_result.choices[0].message.content
-        else:
-            results = post_result
+        collection = self.collect(post_kwargs, post_result, t1, t2)
+        ret = dict(
+            post_result=post_result,
+            collection=collection,
+            content=post_result.choices[0].message.content
+        )
 
-        if return_collection:
-            collection = self.collect(post_kwargs, post_result, t1, t2)
-            results = (results, collection)
-
-        return results
+        return ret
 
     async def on_stream_request(self, sys=None, user=None, messages=None, **post_kwargs):
         post_kwargs = self.make_post_kwargs(sys=sys, user=user, messages=messages, post_kwargs=post_kwargs)
@@ -139,16 +139,19 @@ class ResponseClient(skeletons.RetryModule):
         return AsyncOpenAI(**self.client_kwargs)
 
     def make_post_kwargs(self, sys=None, user=None, messages=None, post_kwargs=dict()):
-        messages = messages or [
-            {
-                "role": "system",
-                "content": sys,
-            },
-            {
-                "role": "user",
-                "content": user,
-            },
-        ]
+        if messages is None:
+            messages = []
+        if sys is not None:
+            messages.append({"role": "system", "content": sys})
+        if user is not None:
+            if isinstance(user, dict):
+                user = json.dumps(user, ensure_ascii=False)
+            messages.append({"role": "user", "content": user})
+
+        for msg in messages:
+            if 'content' in msg and isinstance(msg['content'], dict):
+                msg['content'] = json.dumps(msg['content'], ensure_ascii=False)
+
         if self.max_input_length and len(str(messages)) > self.max_input_length:
             raise exceptions.LLMInputOutOfLengthException(len(str(messages)), self.max_input_length)
 
@@ -183,7 +186,6 @@ class ResponseClient(skeletons.RetryModule):
 
     def request(
             self, sys=None, user=None, messages=None,
-            return_content=True, return_collection=False,
             **post_kwargs
     ):
         t1 = time.time()
@@ -191,16 +193,12 @@ class ResponseClient(skeletons.RetryModule):
         post_result = asyncio.run(self.run(**post_kwargs))
         t2 = time.time()
 
-        if return_content:
-            results = post_result.output_text
-        else:
-            results = post_result
-
-        if return_collection:
-            collection = self.collect(post_kwargs, post_result, t1, t2)
-            results = (results, collection)
-
-        return results
+        collection = self.collect(post_kwargs, post_result, t1, t2)
+        return dict(
+            post_result=post_result,
+            collection=collection,
+            content=post_result.output_text
+        )
 
     async def on_stream_request(self, sys=None, user=None, messages=None, **post_kwargs):
         post_kwargs = self.make_post_kwargs(sys=sys, user=user, messages=messages, post_kwargs=post_kwargs)
@@ -214,11 +212,13 @@ class ResponseClient(skeletons.RetryModule):
                 yield content
 
 
-class VlClient(skeletons.RetryModule):
+class MultimodalClient(skeletons.RetryModule):
     model: str
     client_kwargs: dict = {}
 
     err_type = (ConnectionError, openai.APIConnectionError, exceptions.LLMParseException)
+
+    max_image_size: int | List[int] = None  # (w, h)
 
     @property
     def client(self):
@@ -230,48 +230,104 @@ class VlClient(skeletons.RetryModule):
             prompt=None,
             image_url=None, image_urls=None,
             image_path=None, image_paths=None,
+            video_url=None, video_urls=None,
+            video_path=None, video_paths=None,
+            audio_url=None, audio_urls=None,
+            audio_path=None, audio_paths=None,
             messages=None,
             post_kwargs=dict()
     ):
         if messages is None:
-            prompt = prompt or "What does this picture describe?"
+            messages = []
 
-            content = [
-                {"type": "input_text", "text": prompt},
-            ]
+        content = []
 
-            if image_url is not None:
+        if prompt is not None:
+            content.append({"type": "input_text", "text": prompt})
+
+        if image_url is not None:
+            image_url = self.parse_image_url_input(image_url)
+            content.append(
+                {"type": "input_image", "image_url": image_url}
+            )
+
+        if image_urls is not None:
+            for image_url in image_urls:
+                image_url = self.parse_image_url_input(image_url)
                 content.append(
-                    {"type": "input_image", "image_url": {"url": image_url}}
+                    {"type": "input_image", "image_url": image_url}
                 )
 
-            if image_urls is not None:
-                for image_url in image_urls:
-                    content.append(
-                        {"type": "input_image", "image_url": {"url": image_url}}
-                    )
+        if image_path is not None:
+            base64_image = converter.DataConvert.bytes_to_base64(os_lib.loader.load_bytes(image_path))
+            mime_type = Path(image_path).suffix[1:]
+            content.append(
+                {"type": "input_image", "image_url": f"data:image/{mime_type};base64,{base64_image}"}
+            )
 
-            if image_path is not None:
+        if image_paths is not None:
+            for image_path in image_paths:
                 base64_image = converter.DataConvert.bytes_to_base64(os_lib.loader.load_bytes(image_path))
                 mime_type = Path(image_path).suffix[1:]
                 content.append(
                     {"type": "input_image", "image_url": f"data:image/{mime_type};base64,{base64_image}"}
                 )
 
-            if image_paths is not None:
-                for image_path in image_paths:
-                    base64_image = converter.DataConvert.bytes_to_base64(os_lib.loader.load_bytes(image_path))
-                    mime_type = Path(image_path).suffix[1:]
-                    content.append(
-                        {"type": "input_image", "image_url": f"data:image/{mime_type};base64,{base64_image}"}
-                    )
+        if video_url is not None:
+            content.append(
+                {"type": "input_video", "video_url": video_url}
+            )
 
-            messages = [
+        if video_urls is not None:
+            for video_url in video_urls:
+                content.append(
+                    {"type": "input_video", "video_url": video_url}
+                )
+
+        if video_path is not None:
+            base64 = converter.DataConvert.bytes_to_base64(os_lib.loader.load_bytes(video_path))
+            content.append(
+                {"type": "input_video", "video_url": f"data:;base64,{base64}"}
+            )
+
+        if video_paths is not None:
+            for video_path in video_paths:
+                base64 = converter.DataConvert.bytes_to_base64(os_lib.loader.load_bytes(video_path))
+                content.append(
+                    {"type": "input_video", "video_url": f"data:;base64,{base64}"}
+                )
+
+        if audio_url is not None:
+            content.append(
+                {"type": "input_audio", "audio_url": audio_url}
+            )
+
+        if audio_urls is not None:
+            for audio_url in audio_urls:
+                content.append(
+                    {"type": "input_audio", "audio_url": audio_url}
+                )
+
+        if audio_path is not None:
+            base64 = converter.DataConvert.bytes_to_base64(os_lib.loader.load_bytes(audio_path))
+            content.append(
+                {"type": "input_audio", "audio_url": f"data:;base64,{base64}"}
+            )
+
+        if audio_paths is not None:
+            for audio_path in audio_paths:
+                base64 = converter.DataConvert.bytes_to_base64(os_lib.loader.load_bytes(audio_path))
+                content.append(
+                    {"type": "input_audio", "audio_url": f"data:;base64,{base64}"}
+                )
+
+        if content:
+            messages.append(
                 {
                     "role": "user",
                     "content": content
                 }
-            ]
+            )
 
         post_kwargs.update(
             model=self.model,
@@ -279,6 +335,26 @@ class VlClient(skeletons.RetryModule):
         )
 
         return post_kwargs
+
+    def parse_image_url_input(self, image_url):
+        if self.max_image_size is not None:
+            r = requests.get(image_url, timeout=30)
+            r.raise_for_status()
+            image = converter.DataConvert.bytes_to_image(r.content)
+
+            max_image_size = (self.max_image_size, self.max_image_size) if isinstance(self.max_image_size, int) else self.max_image_size
+
+            w, h = max_image_size
+            img_h, img_w = image.shape[:2]
+
+            if img_w > w or img_h > h:
+                image = cv2.resize(image, None, fx=w / img_w, fy=w / img_w)
+
+            base64_image = converter.DataConvert.image_to_base64(image)
+            mime_type = 'png'
+            image_url = f"data:image/{mime_type};base64,{base64_image}"
+
+        return image_url
 
     async def run(self, **post_kwargs):
         # solve: RuntimeError: Event loop is closed
@@ -309,8 +385,11 @@ class VlClient(skeletons.RetryModule):
             prompt=None,
             image_url=None, image_urls=None,
             image_path=None, image_paths=None,
+            video_url=None, video_urls=None,
+            video_path=None, video_paths=None,
+            audio_url=None, audio_urls=None,
+            audio_path=None, audio_paths=None,
             messages=None,
-            return_content=True, return_collection=False,
             **post_kwargs
     ):
         t1 = time.time()
@@ -318,21 +397,22 @@ class VlClient(skeletons.RetryModule):
             prompt=prompt,
             image_url=image_url, image_urls=image_urls,
             image_path=image_path, image_paths=image_paths,
+            video_url=video_url, video_urls=video_urls,
+            video_path=video_path, video_paths=video_paths,
+            audio_url=audio_url, audio_urls=audio_urls,
+            audio_path=audio_path, audio_paths=audio_paths,
             messages=messages,
             post_kwargs=post_kwargs
         )
         post_result = asyncio.run(self.run(**post_kwargs))
         t2 = time.time()
 
-        if return_content:
-            results = post_result.output_text
-        else:
-            results = post_result
-
-        if return_collection:
-            collection = self.collect(post_kwargs, post_result, t1, t2)
-            results = (results, collection)
-        return results
+        collection = self.collect(post_kwargs, post_result, t1, t2)
+        return dict(
+            post_result=post_result,
+            collection=collection,
+            content=post_result.output_text
+        )
 
 
 class Text2ImageClient(skeletons.RetryModule):
@@ -382,7 +462,6 @@ class Text2ImageClient(skeletons.RetryModule):
 
     def request(
             self, prompt=None,
-            return_collection=False,
             **post_kwargs
     ):
         t1 = time.time()
@@ -390,14 +469,12 @@ class Text2ImageClient(skeletons.RetryModule):
         post_result = self.run(**post_kwargs)
         t2 = time.time()
 
-        results = post_result
-
-        if return_collection:
-            collection = self.collect(post_kwargs, post_result, t1, t2)
-            results = (results, collection)
-
-        return results
-
+        collection = self.collect(post_kwargs, post_result, t1, t2)
+        return dict(
+            post_result=post_result,
+            collection=collection,
+            content=post_result.data
+        )
 
 
 class Image2ImageClient(skeletons.RetryModule):
@@ -413,15 +490,44 @@ class Image2ImageClient(skeletons.RetryModule):
         from openai import OpenAI  # pip install openai
         return OpenAI(**self.client_kwargs)
 
-    def make_post_kwargs(self, prompt=None, image_path=None, image_paths=None, post_kwargs=dict()):
+    def make_post_kwargs(
+            self, prompt=None,
+            image_url=None, image_urls=None,
+            image_path=None, image_paths=None,
+            post_kwargs=dict()
+    ):
+        _image_url = []
         _image_path = []
 
+        if image_url is not None:
+            _image_url.append(image_url)
+        if image_urls is not None:
+            _image_url.extend(image_urls)
         if image_path is not None:
             _image_path.append(image_path)
         if image_paths is not None:
             _image_path.extend(image_paths)
 
         images = []
+        supported_mimes = {
+            'image/jpeg': '.jpg',
+            'image/png': '.png',
+            'image/webp': '.webp',
+        }
+
+        for index, source in enumerate(_image_url, 1):
+            response = requests.get(source, timeout=60)
+            response.raise_for_status()
+
+            mime = response.headers.get('Content-Type', '').split(';', 1)[0].lower()
+            if mime not in supported_mimes:
+                raise ValueError(f'Unsupported image Content-Type: {mime or "missing"}')
+
+            name = Path(urlsplit(source).path).name
+            if not name or Path(name).suffix.lower() not in ('.jpg', '.jpeg', '.png', '.webp'):
+                name = f'image_{index}{supported_mimes[mime]}'
+            images.append((name, response.content, mime))
+
         for source in _image_path:
             path = Path(source)
             mime = {'.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
@@ -464,22 +570,27 @@ class Image2ImageClient(skeletons.RetryModule):
         )
 
     def request(
-            self, prompt=None, image_path=None, image_paths=None,
-            return_collection=False,
+            self, prompt=None,
+            image_url=None, image_urls=None,
+            image_path=None, image_paths=None,
             **post_kwargs
     ):
         t1 = time.time()
-        post_kwargs = self.make_post_kwargs(prompt=prompt, image_path=image_path, image_paths=image_paths, post_kwargs=post_kwargs)
+        post_kwargs = self.make_post_kwargs(
+            prompt=prompt,
+            image_url=image_url, image_urls=image_urls,
+            image_path=image_path, image_paths=image_paths,
+            post_kwargs=post_kwargs
+        )
         post_result = self.run(**post_kwargs)
         t2 = time.time()
 
-        results = post_result
-
-        if return_collection:
-            collection = self.collect(post_kwargs, post_result, t1, t2)
-            results = (results, collection)
-
-        return results
+        collection = self.collect(post_kwargs, post_result, t1, t2)
+        return dict(
+            post_result=post_result,
+            collection=collection,
+            content=post_result.data
+        )
 
 
 class Volcengine(ChatClient):

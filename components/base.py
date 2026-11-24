@@ -10,11 +10,11 @@ class BaseLogPipeline(skeletons.Pipeline):
     def __init__(self, *modules, **kwargs):
         super().__init__(
             *modules,
-            success_callbacks=[_callbacks.TimeLoggerCallback()],
-            failure_callbacks=[_callbacks.StdErrCallback()],
             **kwargs
         )
         self.ignore_errors = True
+        self.callback_wrapper.register_success_callback(_callbacks.TimeLoggerCallback())
+        self.callback_wrapper.register_failure_callback(_callbacks.StdErrCallback())
         self.callback_wrapper.parse_exception = self.parse_exception
 
     def parse_exception(self, e, obj, *args, task_id=None, **kwargs) -> dict:
@@ -121,132 +121,3 @@ class AsyncBaseTaskSequential(skeletons.AsyncIterSequential):
 
 class AsyncBaseModel(AsyncBaseLogSequential, AsyncBaseTaskSequential):
     pass
-
-
-class BaseCallbackModule(skeletons.Module):
-    global_cacher_keys: list = []
-
-    success_code: int = 100
-    error_code: int = 500
-
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-
-        self.add_callback()
-
-    @property
-    def process_info(self):
-        return self.name
-
-    def gen_kwargs(self, obj, **kwargs):
-        global_caches = {k: getattr(self, k) for k in self.global_cacher_keys if hasattr(self, k)}
-        general_kwargs = dict(
-            global_caches=global_caches
-        )
-        kwargs.update(
-            general_kwargs=general_kwargs
-        )
-        return kwargs
-
-
-class MysqlCallbackModule(BaseCallbackModule):
-    add_mysql_callback = True
-    mysql_table: str = ''
-    allow_duplicates = False
-    mysql_cacher_keys: list = []
-    mysql_error_key: str = 'error_msg'
-    mysql_status_code_key: str = ''
-    mysql_filter_mapping = {'id': 'id'}  # (mysql_key, obj_key)
-
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-
-        if self.add_mysql_callback:
-            self.callback_wrapper.register_success_callback(db.MysqlDbSuccessCallback(self.mysql_table))
-            self.callback_wrapper.register_failure_callback(db.MySqlDbErrCallback(self.mysql_table))
-
-    def gen_kwargs(self, obj, **kwargs):
-        kwargs = super().gen_kwargs(obj, **kwargs)
-        general_kwargs = kwargs.get('general_kwargs', {})
-        db_general_kwargs = dict(
-            mysql_table=self.mysql_table,
-            allow_duplicates=self.allow_duplicates,
-            filter_mapping=self.mysql_filter_mapping,
-            cacher_keys=self.mysql_cacher_keys,
-            error_key=self.mysql_error_key,
-            status_code_key=self.mysql_status_code_key,
-            success_code=self.success_code,
-            error_code=self.error_code
-        )
-        if 'MysqlDbSuccessCallback' in kwargs['callback_status']:
-            kwargs['callback_status']['MysqlDbSuccessCallback'] = dict(
-                **db_general_kwargs,
-                **general_kwargs
-            )
-
-        if 'MysqlDbErrCallback' in kwargs['callback_status']:
-            kwargs['callback_status']['MysqlDbErrCallback'] = dict(
-                **db_general_kwargs,
-                **general_kwargs
-            )
-
-        return kwargs
-
-
-class UrlCallbackModule(BaseCallbackModule):
-    add_url_success_callback = False
-    add_url_fail_callback = True
-    url_cacher_keys: list = []
-
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-
-        if self.add_url_success_callback:
-            self.callback_wrapper.register_success_callback(_callbacks.UrlSuccessCallback())
-        if self.add_url_fail_callback:
-            self.callback_wrapper.register_failure_callback(_callbacks.UrlErrCallback())
-
-    def gen_kwargs(self, obj, **kwargs):
-        kwargs = super().gen_kwargs(obj, **kwargs)
-        general_kwargs = kwargs.get('general_kwargs', {})
-
-        if 'UrlSuccessCallback' in kwargs['callback_status']:
-            kwargs['callback_status']['UrlSuccessCallback'] = dict(
-                cacher_keys=self.url_cacher_keys,
-                **general_kwargs
-            )
-
-        if 'UrlErrCallback' in kwargs['callback_status']:
-            kwargs['callback_status']['UrlErrCallback'] = dict(
-                cacher_keys=self.url_cacher_keys,
-                **general_kwargs
-            )
-
-        return kwargs
-
-
-class TempMysqlCallbackModule(MysqlCallbackModule):
-    add_temp_mysql_callback = True
-    temp_mysql_table: str
-    temp_mysql_global_cacher_keys: list = []
-    temp_mysql_cacher_keys: list = []
-
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-
-        if self.add_temp_mysql_callback:
-            self.callback_wrapper.register_success_callback(db.MysqlDbSuccessCallback(self.temp_mysql_table, name='TempMysqlDbSuccessCallback'))
-
-    def gen_kwargs(self, obj, **kwargs):
-        kwargs = super().gen_kwargs(obj, **kwargs)
-        if 'TempMysqlDbSuccessCallback' in kwargs['callback_status']:
-            temp_global_caches = {k: getattr(self, k) for k in self.temp_mysql_global_cacher_keys if hasattr(self, k)}
-            kwargs['callback_status']['TempMysqlDbSuccessCallback'] = dict(
-                allow_duplicates=self.allow_duplicates,
-                filter_mapping=self.mysql_filter_mapping,
-                mysql_table=self.temp_mysql_table,
-                global_caches=temp_global_caches,
-                cacher_keys=self.temp_mysql_cacher_keys,
-            )
-
-        return kwargs

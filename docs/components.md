@@ -93,7 +93,7 @@ print(pipe({'task_id': 't1', 'kwargs': {'text': 'hi'}}, task_id='t1'))
 
 ### BaseLogPipeline
 
-默认挂耗时日志、标准错误回调，并 `ignore_errors=True`。异常会变成错误响应 dict，而不是把进程打崩。
+默认追加耗时日志、标准错误回调，并 `ignore_errors=True`。构造时传入的 `success_callbacks` / `failure_callbacks` 会保留。异常会变成错误响应 dict，而不是把进程打崩。
 
 ```python
 from components.base import BaseLogPipeline
@@ -165,7 +165,7 @@ class Model(BaseModelWithMysqlDb):
 # m({'task_id': 't1', 'kwargs': {'text': 'x'}}, task_id='t1')
 ```
 
-基类**不会**自动把失败写入数据库。需要失败落库时，在子模块上用 `MysqlCallbackModule`，或自行 `register_failure_callback`。
+基类**不会**自动把失败写入数据库。需要失败落库时，组合 `_callbacks.SqlCallbackModule` / `SqlCallbackPipeline`，或自行 `register_failure_callback`。
 
 ### AsyncBaseTaskSequential / AsyncBaseLogSequential / AsyncBaseModel
 
@@ -199,96 +199,7 @@ async def main():
 
 需自己提供异步输入模块（见 [Workflows](./workflows.md) 的 `AsyncIterSequential`）。
 
-### BaseCallbackModule
-
-给模块挂上 `CallbackWrapper`，并通过 `global_cacher_keys` 把实例属性塞进 `general_kwargs['global_caches']`，供成功/失败回调写入。
-
-```python
-from components.base import BaseCallbackModule
-
-
-class Step(BaseCallbackModule):
-    global_cacher_keys = ['tag']
-    tag = 'v1'
-
-    def on_process(self, obj, **kwargs):
-        obj = dict(obj)
-        obj['ok'] = True
-        return obj
-```
-
-### MysqlCallbackModule
-
-成功 / 失败时更新 MySQL。常用类属性：
-
-| 属性 | 含义 |
-| --- | --- |
-| `mysql_table` | 表名 |
-| `mysql_cacher_keys` | 从 `obj` 里取出写入的字段 |
-| `mysql_filter_mapping` | `{库字段: obj字段}`，用作更新条件，默认 `id → id` |
-| `mysql_status_code_key` | 写入成功码 / 失败码的列 |
-| `mysql_error_key` | 失败信息列，默认 `error_msg` |
-| `success_code` / `error_code` | 默认 100 / 500 |
-| `allow_duplicates` | 是否允许插入重复行 |
-
-```python
-from components.base import MysqlCallbackModule
-
-
-class Persist(MysqlCallbackModule):
-    mysql_table = 'demo_task'
-    mysql_cacher_keys = ['result']
-    mysql_filter_mapping = {'task_id': 'task_id'}
-    mysql_status_code_key = 'status'
-
-    def on_process(self, obj, **kwargs):
-        obj = dict(obj)
-        obj['result'] = obj.get('text', '').upper()
-        return obj
-```
-
-关回调：`add_mysql_callback = False`。
-
-### UrlCallbackModule
-
-请求里带 `callback_url` 时，结束后 POST 一份成功或失败 JSON。默认只挂失败回调；成功需 `add_url_success_callback = True`。
-
-```python
-from components.base import UrlCallbackModule
-
-
-class Notify(UrlCallbackModule):
-    add_url_success_callback = True
-    add_url_fail_callback = True
-    url_cacher_keys = ['result']
-
-    def on_process(self, obj, **kwargs):
-        obj = dict(obj)
-        obj['result'] = 1
-        return obj
-
-
-# Notify()(
-#     {'result': 1},
-#     task_id='t1',
-#     callback_url='http://127.0.0.1:8000/hook',
-# )
-```
-
-### TempMysqlCallbackModule
-
-在正式表之外，再往 `temp_mysql_table` 写一份成功快照（例如模型调用明细）。用 `temp_mysql_cacher_keys` / `temp_mysql_global_cacher_keys` 控制写入字段。
-
-```python
-from components.base import TempMysqlCallbackModule
-
-
-class Step(TempMysqlCallbackModule):
-    mysql_table = 'demo_task'
-    temp_mysql_table = 'demo_task_temp'
-    mysql_cacher_keys = ['result']
-    temp_mysql_cacher_keys = ['prompt', 'content']
-```
+回调相关的模块已迁到 `_callbacks`，见第 4 节。`base` 只保留任务与日志流水线。
 
 ---
 
@@ -336,9 +247,9 @@ c = FakeCacher()
 assert c.get_one() == {}
 ```
 
-### MysqlDbSuccessCallback / MySqlDbErrCallback
+### MysqlDbSuccessCallback / MysqlDbErrCallback
 
-给 `CallbackWrapper` 用的落库回调。一般不要手动调，由 `MysqlCallbackModule` 注册。成功时按 `cacher_keys` 写字段并清空 `error_key`；失败时写入 `error_msg` 和状态码。
+旧式 `CallbackWrapper` 落库回调。成功时按 `cacher_keys` 写字段并清空 `error_key`；失败时写入错误信息和状态码。新代码优先使用 `_callbacks.SqlSuccessCallback` / `SqlErrCallback`。
 
 ---
 
@@ -375,9 +286,58 @@ m = Work(success_callbacks=[
 
 失败时打 traceback。`BaseLogPipeline` 默认已挂。
 
-### UrlSuccessCallback / UrlErrCallback
+### ProcessCallbackModule
 
-见 `UrlCallbackModule`。成功体用 `BaseSuccessResponse`，失败体用 `BaseErrResponse`。没有 `callback_url` 则什么都不发。
+成功和失败回调的公共装配基类。可通过以下类属性控制三个生命周期阶段的数据：
+
+| 属性 | 含义 |
+| --- | --- |
+| `start_cacher_keys` / `end_cacher_keys` | 开始 / 成功结束时从 `obj` 取出的字段 |
+| `err_cacher_keys` | 失败时从 `obj` 取出的字段 |
+| `global_cacher_keys` | 从模块属性或调用参数取出的公共字段 |
+| `status_code_key` / `status_msg_key` | 状态码、状态信息字段名 |
+| `processing_code` / `success_code` / `error_code` | 默认 100 / 200 / 500 |
+| `add_start_cacher` / `add_end_cacher` | 是否处理开始 / 结束阶段 |
+| `add_success_callback` / `add_err_callback` | 是否注册成功 / 失败回调 |
+
+通常直接使用下面的 URL 或 SQL 子类，不直接继承本类。
+
+### UrlCallbackModule / UrlCallbackPipeline
+
+请求带 `callback_url` 时，在开始、成功结束或失败后 POST JSON；没有 URL 时跳过。成功体使用 `BaseSuccessResponse`，失败体使用 `BaseErrResponse`。
+
+```python
+from components._callbacks import UrlCallbackPipeline
+
+
+class Notify(UrlCallbackPipeline):
+    end_cacher_keys = ['result']
+    global_cacher_keys = ['task_id']
+    add_start_cacher = False
+
+
+# Notify(Work())({'result': 1}, task_id='t1', callback_url='http://127.0.0.1:8000/hook')
+```
+
+### SqlCallbackModule / SqlCallbackPipeline
+
+在开始、成功结束和失败阶段写入缓存后端。默认 `cacher_type='MySqlCacher'`；缓存类由 `utils.os_lib.make_function_fn` 注册，也可切换成 `FakeCacher` 等已注册实现。
+
+```python
+from components._callbacks import SqlCallbackPipeline
+
+
+class Persist(SqlCallbackPipeline):
+    sql_table = 'demo_task'
+    filter_mapping = {'task_id': 'task_id'}
+    start_cacher_keys = ['prompt']
+    end_cacher_keys = ['result']
+    err_cacher_keys = ['prompt']
+    status_code_key = 'status'
+    status_msg_key = 'message'
+```
+
+`allow_duplicates=False` 时，开始阶段可插入记录并把生成的主键保存在 `callback_status`，供结束或失败阶段更新同一行。`SqlSuccessCallback` / `SqlErrCallback` 是底层实现，一般无需手动注册。
 
 ---
 
@@ -508,9 +468,9 @@ POST 后把模型的异步/同步生成器包成 `StreamingResponse`。
 
 密钥用环境变量或构造参数，不要写进代码和文档。
 
-### openai.Openai
+### openai.BaseClient / ChatClient
 
-OpenAI 兼容 Chat Completions。`obj['post_kwargs']` 需含 `messages`。
+`BaseClient` 统一声明模型、客户端配置、重试异常和 `request` / `make_post_kwargs` / `run` / `collect` 接口。具体调用使用子类；`ChatClient` 对接 OpenAI 兼容 Chat Completions。
 
 ```python
 from components.sdks.openai import ChatClient
@@ -519,87 +479,59 @@ client = ChatClient(
     model='demo-model',
     client_kwargs=dict(api_key='***', base_url='http://127.0.0.1:8000/v1'),
 )
-ret = client({'post_kwargs': {'messages': [
-    {'role': 'user', 'content': 'ping'},
-]}})
+ret = client.request(messages=[{'role': 'user', 'content': 'ping'}])
 print(ret['content'])
 ```
 
-流式：`async for chunk in client.on_stream_process({'post_kwargs': {...}})`。  
-超长输入可设 `max_input_length`；`finish_reason == content_filter` 会抛 `LLMBlockException`。
+`request` 也接受单个 `sys` / `user` 或多个 `syses` / `users`。流式调用 `on_stream_request(...)`。超长输入可设 `max_input_length`；`finish_reason == content_filter` 会抛 `LLMBlockException`。
 
-### openai.OpenaiMysqlCallbackModule
-
-调用成功后把 messages、content、token 用量、耗时写入 `mysql_table`。过滤条件默认 `pid` / `sid`。
+各客户端的 `collection` 现在统一为：
 
 ```python
-from components.sdks.openai import ChatClientMysqlCallbackModule
+{
+    'model': 'demo-model',
+    'inputs': ...,
+    'outputs': {'content': ...},
+    'usages': {...},
+    'duration': 0.0,
+}
+```
 
-llm = ChatClientMysqlCallbackModule(
+### openai.ResponseClient
+
+对接 OpenAI Responses API，支持普通消息和 `function_call_output`；非字符串内容会序列化为 JSON。返回值结构与 `ChatClient` 相同，并记录 reasoning token。
+
+### openai.MultimodalClient
+
+对接多模态 Responses API，支持文本、图片、视频和音频的 URL / 本地路径输入。可一次传入 `prompt` 或 `prompts`。
+
+```python
+from components.sdks.openai import MultimodalClient
+
+client = MultimodalClient(
     model='demo-model',
-    mysql_table='llm_call',
-    client_kwargs=dict(api_key='***', base_url='http://127.0.0.1:8000/v1'),
+    client_kwargs=dict(api_key='***', base_url='https://api.openai.com/v1'),
 )
-llm(
-    {'post_kwargs': {'messages': [{'role': 'user', 'content': 'hi'}]}},
-    pid=1,
-    sid='step-1',
-    task_id='t1',
-)
+# ret = client.request(prompt='描述图片', image_url='https://example.com/a.png')
 ```
 
-### openai.Volcengine
+`multimodal_protocol` 可设 `openai`、`qwen` 或 `auto`（默认按 `base_url` 判断）。OpenAI 协议不接受 Qwen 的 `input_video`；音频格式也会按协议校验。图片 URL 默认原样传递，服务端因超时或 30000 字节限制拒绝时会下载并转成 data URL 重试。
 
-对 `ChatClient` 的薄封装：`request(sys, user)` 拼 system/user 消息。默认 `disable_thinking=True`。连接类错误会重试。
+### openai.Text2ImageClient / Image2ImageClient
+
+分别对接 OpenAI 兼容的图片生成和图片编辑接口。`Image2ImageClient` 接受单个或多个图片 URL / 路径；两者都把图片内容放在 `outputs.content`。
+
+### openai.VolcengineChatClient
+
+预设火山方舟 `base_url` 的 `ChatClient`，API key 默认读取 `VOL_API_KEY`。
 
 ```python
-from components.sdks.openai import Volcengine
+from components.sdks.openai import VolcengineChatClient
 
-class Chat(Volcengine):
-    model = 'demo-model'
-    client_kwargs = dict(api_key='***', base_url='https://example.com/v1')
-
-text = Chat().request('You are a helper.', 'Say hi.')
+client = VolcengineChatClient(model='demo-model')
+# ret = client.request(sys='You are a helper.', user='Say hi.')
 ```
 
-`return_content=False` 时返回完整 `obj`。`global_kwargs` 会传给内部 client（如 `pid` / `sid` / `task_id`）。
-
-### openai.VolcengineMysqlModule
-
-与上相同，但内部换成会落库的 client。必须设 `llm_cacher_mysql_table`。
-
-```python
-from components.sdks.openai import VolcengineMysqlModule
-from workflows import skeletons
-
-
-class LlmStep(VolcengineMysqlModule):
-    model = 'demo-model'
-    llm_cacher_mysql_table = 'llm_call'
-
-    def on_process(self, obj, task_id=None, **kwargs):
-        obj = dict(obj)
-        obj['content'] = self.request(
-            'You are a helper.',
-            obj['text'],
-            global_kwargs=dict(pid=obj.get('id'), task_id=task_id, sid='main'),
-        )
-        return obj
-```
-
-### openai.QwenVl
-
-多模态：传入图片 URL。
-
-```python
-from components.sdks.openai import QwenVl
-
-class VL(QwenVl):
-    model = 'qwen-vl-max-latest'
-    client_kwargs = dict(api_key='***', base_url='https://example.com/v1')
-
-# VL().request('https://example.com/a.png')
-```
 
 ### volcengine.Model / DoubaoSeed
 
@@ -627,16 +559,28 @@ class Pool(MultiOpenaiAccountWrapper):
 # wrapped = Pool(DoubaoSeed(model='demo-model'))
 ```
 
-### bailian.Model
+### bailian.Image2ImageClient
 
-DashScope `Generation.call`。`llm_request(**post_kwargs)` 返回 content 字符串。
+调用 DashScope 图像编辑接口。`request(prompt=..., image_path=...)` 支持单张或多张本地图片，返回值包含原始响应、统一 `collection` 和快捷字段 `content`。
 
 ```python
-from components.sdks.bailian import Model
+from components.sdks.bailian import Image2ImageClient
 
-m = Model(api_key='***', model='qwen-max')
-# m.llm_request(messages=[{'role': 'user', 'content': 'hi'}])
+client = Image2ImageClient(model='demo-model', client_kwargs={'api_key': '***'})
+# ret = client.request(prompt='改成水彩风', image_path='input.png')
 ```
+
+### bailian.VideoGenerateClient
+
+调用 DashScope 异步视频生成并轮询到终态。支持首尾帧、参考图片 / 视频 / 音频、文件和公开链接；会校验组合约束及 Wan 3.0 的数量上限。最终视频 URL 位于返回值 `content` 和 `collection['outputs']['content']`。
+
+### bailian.AudioGenerateClient
+
+通过百炼语音生成 HTTP 接口合成音频。`text_prompt` 必填且不超过 3000 字，可附最多 3 个参考音频 URL 或本地 `.wav` / `.mp3` / `.ogg` / `.opus` 文件。可用 `endpoint`、`base_url` 或 `workspace_id` 配置地址，密钥读取 `api_key` 或 `DASHSCOPE_API_KEY`。
+
+### bailian.DecisionClient
+
+调用百炼 TypeSafe System One 决策模型。`state` 接受字符串、dict 或 list；`questions` 最多 16 项，题型支持 `choice`、`noul`、`score`。答案同时位于 `content` 和 `collection['outputs']['answers']`。
 
 ### simple_client.BaseImageRequestClient
 
@@ -756,7 +700,7 @@ class Model(BaseModelWithoutDb):
         super().__init__(Work.from_configs(cfgs), **kwargs)
 ```
 
-需要进度和失败可见时：任务类用 `BaseModelWithMysqlDb`，关键步骤用 `MysqlCallbackModule`，对外再配 `fetch` 查询节点（`MysqlDbModule.cacher.get_one`）。
+需要进度和失败可见时：任务类用 `BaseModelWithMysqlDb`，关键步骤组合 `SqlCallbackModule` 或直接使用 `SqlCallbackPipeline`，对外再配 `fetch` 查询节点（`MysqlDbModule.cacher.get_one`）。
 
 选择建议：
 
@@ -764,10 +708,10 @@ class Model(BaseModelWithoutDb):
 | --- | --- |
 | HTTP 入参/出参 | `template.BaseRequest` / `BaseSuccessResponse` |
 | 无状态任务 | `BaseModelWithoutDb` |
-| 按 task_id 续跑、可查 | `BaseModelWithMysqlDb` + 子模块 `MysqlCallbackModule` |
+| 按 task_id 续跑、可查 | `BaseModelWithMysqlDb` + `SqlCallbackModule` / `SqlCallbackPipeline` |
 | 结束后通知调用方 | `UrlCallbackModule` |
 | YAML 自动出 `/sync` `/async` | `api.create_app` |
-| OpenAI 兼容对话 | `sdks.openai.Volcengine` 或 `ChatClient` |
-| 调用明细落库 | `VolcengineMysqlModule` / `ChatClientMysqlCallbackModule` |
+| OpenAI 兼容对话 | `sdks.openai.VolcengineChatClient` 或 `ChatClient` |
+| 调用明细落库 | 客户端流水线组合 `SqlCallbackModule` |
 | 图片 HTTP 推理 | `simple_client.BaseImageRequestClient` |
 | Triton | `TritonModule` |

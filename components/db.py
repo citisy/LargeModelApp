@@ -116,7 +116,7 @@ class MysqlDbSuccessCallback(callbacks.Module):
             self.cacher.cache_one(data, **cache_kwargs)
 
 
-class MySqlDbErrCallback(callbacks.Module):
+class MysqlDbErrCallback(callbacks.Module):
     def __init__(self, mysql_table: str, **kwargs):
         super().__init__(**kwargs)
         if mysql_table:

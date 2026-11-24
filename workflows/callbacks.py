@@ -176,7 +176,7 @@ class CallbackWrapper:
 
     def gen_kwargs(self, obj, **kwargs):
         return dict(
-            callback_status={name: None for name, _ in self.success_callbacks + self.failure_callbacks}
+            callback_status={name: {} for name, _ in self.success_callbacks + self.failure_callbacks}
         )
 
     def process_wrap(self, func, **kwargs):

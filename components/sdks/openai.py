@@ -1,41 +1,86 @@
 import asyncio
 import json
 import os
+import time
+from pathlib import Path
 from typing import List
+from urllib.parse import urlsplit
 
+import cv2
 import openai
 import requests
 
-from workflows import exceptions, skeletons, callbacks
-import time
 from utils import converter, os_lib
-from pathlib import Path
-from urllib.parse import urlsplit
-import cv2
+from workflows import exceptions, skeletons
 
 
-class ChatClient(skeletons.RetryModule):
+class BaseClient(skeletons.RetryModule):
     model: str
     client_kwargs: dict = {}
 
+    err_type = (
+        ConnectionError,
+        openai.APIConnectionError,
+        openai.BadRequestError,
+        openai.InternalServerError,
+        exceptions.LLMParseException,
+        requests.exceptions.ReadTimeout,
+        requests.exceptions.ConnectionError
+    )
+
+    @property
+    def client(self):
+        raise NotImplementedError
+
+    def request(self, *args, **kwargs):
+        raise NotImplementedError
+
+    def make_post_kwargs(self, *args, **kwargs):
+        raise NotImplementedError
+
+    def run(self, *args, **kwargs):
+        raise NotImplementedError
+
+    def collect(self, *args, **kwargs):
+        raise NotImplementedError
+
+
+class ChatClient(BaseClient):
     max_input_length = None
     disable_thinking = False
-
-    err_type = (ConnectionError, openai.APIConnectionError, exceptions.LLMParseException)
 
     @property
     def client(self):
         from openai import AsyncOpenAI  # pip install openai
         return AsyncOpenAI(**self.client_kwargs)
 
-    def make_post_kwargs(self, sys=None, user=None, messages=None, post_kwargs=dict()):
+    def make_post_kwargs(
+            self,
+            sys=None, user=None,
+            syses=None, users=None,
+            messages=None, post_kwargs=dict()
+    ):
         if messages is None:
             messages = []
+
+        if syses is None:
+            syses = []
+
         if sys is not None:
+            syses = [sys] + syses
+
+        for sys in syses:
             messages.append({"role": "system", "content": sys})
+
+        if users is None:
+            users = []
+
         if user is not None:
-            if isinstance(user, dict):
-                user = json.dumps(user, ensure_ascii=False)
+            users = [user] + users
+
+        for user in users:
+            if not isinstance(user, str):
+                user = json.dumps(user, ensure_ascii=False, default=str)
             messages.append({"role": "user", "content": user})
 
         if self.max_input_length and len(str(messages)) > self.max_input_length:
@@ -83,23 +128,32 @@ class ChatClient(skeletons.RetryModule):
 
         return dict(
             model=self.model,
-            messages=post_kwargs['messages'],
-            content=content,
-            reasoning_content=reasoning_content,
-            total_tokens=total_tokens,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            reasoning_tokens=reasoning_tokens,
+            inputs=post_kwargs['messages'],
+            outputs=dict(
+                content=content,
+                reasoning_content=reasoning_content,
+            ),
+            usages=dict(
+                total_tokens=total_tokens,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                reasoning_tokens=reasoning_tokens,
+            ),
             duration=t2 - t1
         )
 
     def request(
             self,
             sys=None, user=None, messages=None,
+            syses=None, users=None,
             **post_kwargs
     ):
         t1 = time.time()
-        post_kwargs = self.make_post_kwargs(sys=sys, user=user, messages=messages, post_kwargs=post_kwargs)
+        post_kwargs = self.make_post_kwargs(
+            sys=sys, user=user,
+            syses=syses, users=users,
+            messages=messages, post_kwargs=post_kwargs
+        )
         post_result = asyncio.run(self.run(**post_kwargs))
         t2 = time.time()
 
@@ -124,14 +178,9 @@ class ChatClient(skeletons.RetryModule):
                 yield content
 
 
-class ResponseClient(skeletons.RetryModule):
-    model: str
-    client_kwargs: dict = {}
-
+class ResponseClient(BaseClient):
     max_input_length = None
     disable_thinking = False
-
-    err_type = (ConnectionError, openai.APIConnectionError, exceptions.LLMParseException)
 
     @property
     def client(self):
@@ -144,13 +193,15 @@ class ResponseClient(skeletons.RetryModule):
         if sys is not None:
             messages.append({"role": "system", "content": sys})
         if user is not None:
-            if isinstance(user, dict):
-                user = json.dumps(user, ensure_ascii=False)
+            if not isinstance(user, str):
+                user = json.dumps(user, ensure_ascii=False, default=str)
             messages.append({"role": "user", "content": user})
 
         for msg in messages:
-            if 'content' in msg and isinstance(msg['content'], dict):
-                msg['content'] = json.dumps(msg['content'], ensure_ascii=False)
+            if 'role' in msg and not isinstance(msg['content'], str):
+                msg['content'] = json.dumps(msg['content'], ensure_ascii=False, default=str)
+            elif 'type' in msg and msg['type'] == 'function_call_output' and not isinstance(msg['output'], str):
+                msg['output'] = json.dumps(msg['output'], ensure_ascii=False, default=str)
 
         if self.max_input_length and len(str(messages)) > self.max_input_length:
             raise exceptions.LLMInputOutOfLengthException(len(str(messages)), self.max_input_length)
@@ -173,14 +224,21 @@ class ResponseClient(skeletons.RetryModule):
         prompt_tokens = getattr(usage, 'input_tokens', 0) if usage else 0
         completion_tokens = getattr(usage, 'output_tokens', 0) if usage else 0
         total_tokens = getattr(usage, 'total_tokens', 0) if usage else 0
+        output_details = getattr(usage, 'output_tokens_details', None) if usage else None
+        reasoning_tokens = getattr(output_details, 'reasoning_tokens', 0) if output_details else 0
 
         return dict(
             model=self.model,
-            input=post_kwargs['input'],
-            content=content,
-            total_tokens=total_tokens,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
+            inputs=post_kwargs['input'],
+            outputs=dict(
+                content=content,
+            ),
+            usages=dict(
+                total_tokens=total_tokens,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                reasoning_tokens=reasoning_tokens,
+            ),
             duration=t2 - t1
         )
 
@@ -212,13 +270,13 @@ class ResponseClient(skeletons.RetryModule):
                 yield content
 
 
-class MultimodalClient(skeletons.RetryModule):
-    model: str
-    client_kwargs: dict = {}
-
-    err_type = (ConnectionError, openai.APIConnectionError, exceptions.LLMParseException)
+class MultimodalClient(BaseClient):
+    # auto: infer from base_url; may be explicitly set to "openai" or "qwen"
+    multimodal_protocol = 'auto'
 
     max_image_size: int | List[int] = None  # (w, h)
+
+    disable_thinking = False
 
     @property
     def client(self):
@@ -227,7 +285,7 @@ class MultimodalClient(skeletons.RetryModule):
 
     def make_post_kwargs(
             self,
-            prompt=None,
+            prompt=None, prompts=None,
             image_url=None, image_urls=None,
             image_path=None, image_paths=None,
             video_url=None, video_urls=None,
@@ -235,6 +293,7 @@ class MultimodalClient(skeletons.RetryModule):
             audio_url=None, audio_urls=None,
             audio_path=None, audio_paths=None,
             messages=None,
+            force_convert_image_url=False,
             post_kwargs=dict()
     ):
         if messages is None:
@@ -245,15 +304,21 @@ class MultimodalClient(skeletons.RetryModule):
         if prompt is not None:
             content.append({"type": "input_text", "text": prompt})
 
+        if prompts is not None:
+            for prompt in prompts:
+                content.append({"type": "input_text", "text": prompt})
+
         if image_url is not None:
-            image_url = self.parse_image_url_input(image_url)
+            if force_convert_image_url:
+                image_url = self.parse_image_url_input(image_url)
             content.append(
                 {"type": "input_image", "image_url": image_url}
             )
 
         if image_urls is not None:
             for image_url in image_urls:
-                image_url = self.parse_image_url_input(image_url)
+                if force_convert_image_url:
+                    image_url = self.parse_image_url_input(image_url)
                 content.append(
                     {"type": "input_image", "image_url": image_url}
                 )
@@ -272,6 +337,13 @@ class MultimodalClient(skeletons.RetryModule):
                 content.append(
                     {"type": "input_image", "image_url": f"data:image/{mime_type};base64,{base64_image}"}
                 )
+
+        has_video_input = any((video_url, video_urls, video_path, video_paths))
+        if has_video_input and self.resolved_multimodal_protocol == 'openai':
+            raise ValueError(
+                'OpenAI Responses does not support Qwen input_video content. '
+                'Use image frames or a provider-specific video workflow instead.'
+            )
 
         if video_url is not None:
             content.append(
@@ -298,28 +370,18 @@ class MultimodalClient(skeletons.RetryModule):
                 )
 
         if audio_url is not None:
-            content.append(
-                {"type": "input_audio", "audio_url": audio_url}
-            )
+            content.append(self.parse_audio_url_input(audio_url))
 
         if audio_urls is not None:
             for audio_url in audio_urls:
-                content.append(
-                    {"type": "input_audio", "audio_url": audio_url}
-                )
+                content.append(self.parse_audio_url_input(audio_url))
 
         if audio_path is not None:
-            base64 = converter.DataConvert.bytes_to_base64(os_lib.loader.load_bytes(audio_path))
-            content.append(
-                {"type": "input_audio", "audio_url": f"data:;base64,{base64}"}
-            )
+            content.append(self.parse_audio_path_input(audio_path))
 
         if audio_paths is not None:
             for audio_path in audio_paths:
-                base64 = converter.DataConvert.bytes_to_base64(os_lib.loader.load_bytes(audio_path))
-                content.append(
-                    {"type": "input_audio", "audio_url": f"data:;base64,{base64}"}
-                )
+                content.append(self.parse_audio_path_input(audio_path))
 
         if content:
             messages.append(
@@ -329,12 +391,100 @@ class MultimodalClient(skeletons.RetryModule):
                 }
             )
 
+        if self.disable_thinking:
+            post_kwargs.setdefault(
+                'extra_body',
+                dict(
+                    thinking={
+                        "type": "disabled"
+                    },
+                    chat_template_kwargs={"enable_thinking": False},
+                    enable_thinking=False
+                )
+            )
+
         post_kwargs.update(
             model=self.model,
             input=messages,
         )
 
         return post_kwargs
+
+    @property
+    def resolved_multimodal_protocol(self):
+        if self.multimodal_protocol in {'openai', 'qwen'}:
+            return self.multimodal_protocol
+        if self.multimodal_protocol != 'auto':
+            raise ValueError(
+                'multimodal_protocol must be "auto", "openai", or "qwen"'
+            )
+
+        base_url = str(
+            self.client_kwargs.get('base_url')
+            or os.getenv('OPENAI_BASE_URL', '')
+        ).lower()
+        qwen_hosts = ('aliyuncs.com', 'aliyun.com', 'dashscope')
+        return 'qwen' if any(host in base_url for host in qwen_hosts) else 'openai'
+
+    @staticmethod
+    def parse_audio_format(path_or_url):
+        path = urlsplit(str(path_or_url)).path
+        audio_format = Path(path).suffix.lower().lstrip('.')
+        supported_formats = {'mp3', 'wav', 'amr', '3gp', '3gpp', 'aac'}
+        if audio_format not in supported_formats:
+            raise ValueError(
+                f'Unsupported audio format: {Path(path).suffix or "<missing>"}. '
+                f'Supported formats: {", ".join(sorted(supported_formats))}'
+            )
+        return audio_format
+
+    def make_audio_input(self, base64_audio, audio_format):
+        if self.resolved_multimodal_protocol == 'qwen':
+            return {
+                "type": "input_audio",
+                "data": f'data:audio/{audio_format};base64,{base64_audio}',
+                "format": audio_format,
+            }
+
+        if audio_format not in {'mp3', 'wav'}:
+            raise ValueError(
+                f'OpenAI input_audio only supports mp3 and wav, got: {audio_format}'
+            )
+        return {
+            "type": "input_audio",
+            "input_audio": {
+                "data": base64_audio,
+                "format": audio_format,
+            },
+        }
+
+    def parse_audio_url_input(self, audio_url):
+        if str(audio_url).startswith('data:audio/'):
+            audio_format = str(audio_url).split('/', 1)[1].split(';', 1)[0]
+            if audio_format == 'mpeg':
+                audio_format = 'mp3'
+            base64_audio = str(audio_url).split(',', 1)[1]
+            return self.make_audio_input(base64_audio, audio_format)
+
+        audio_format = self.parse_audio_format(audio_url)
+        if self.resolved_multimodal_protocol == 'qwen':
+            return {
+                "type": "input_audio",
+                "audio_url": audio_url,
+                "format": audio_format,
+            }
+
+        response = requests.get(audio_url, timeout=30)
+        response.raise_for_status()
+        base64_audio = converter.DataConvert.bytes_to_base64(response.content)
+        return self.make_audio_input(base64_audio, audio_format)
+
+    def parse_audio_path_input(self, audio_path):
+        audio_format = self.parse_audio_format(audio_path)
+        base64_audio = converter.DataConvert.bytes_to_base64(
+            os_lib.loader.load_bytes(audio_path)
+        )
+        return self.make_audio_input(base64_audio, audio_format)
 
     def parse_image_url_input(self, image_url):
         if self.max_image_size is not None:
@@ -369,20 +519,27 @@ class MultimodalClient(skeletons.RetryModule):
         prompt_tokens = getattr(usage, 'input_tokens', 0) if usage else 0
         completion_tokens = getattr(usage, 'output_tokens', 0) if usage else 0
         total_tokens = getattr(usage, 'total_tokens', 0) if usage else 0
+        output_details = getattr(usage, 'output_tokens_details', None) if usage else None
+        reasoning_tokens = getattr(output_details, 'reasoning_tokens', 0) if output_details else 0
 
         return dict(
             model=self.model,
-            input=post_kwargs['input'],
-            content=content,
-            total_tokens=total_tokens,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
+            inputs=post_kwargs['input'],
+            outputs=dict(
+                content=content,
+            ),
+            usages=dict(
+                total_tokens=total_tokens,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                reasoning_tokens=reasoning_tokens,
+            ),
             duration=t2 - t1
         )
 
     def request(
             self,
-            prompt=None,
+            prompt=None, prompts=None,
             image_url=None, image_urls=None,
             image_path=None, image_paths=None,
             video_url=None, video_urls=None,
@@ -393,18 +550,36 @@ class MultimodalClient(skeletons.RetryModule):
             **post_kwargs
     ):
         t1 = time.time()
-        post_kwargs = self.make_post_kwargs(
-            prompt=prompt,
-            image_url=image_url, image_urls=image_urls,
-            image_path=image_path, image_paths=image_paths,
-            video_url=video_url, video_urls=video_urls,
-            video_path=video_path, video_paths=video_paths,
-            audio_url=audio_url, audio_urls=audio_urls,
-            audio_path=audio_path, audio_paths=audio_paths,
-            messages=messages,
-            post_kwargs=post_kwargs
-        )
-        post_result = asyncio.run(self.run(**post_kwargs))
+        try:
+            post_kwargs = self.make_post_kwargs(
+                prompt=prompt, prompts=prompts,
+                image_url=image_url, image_urls=image_urls,
+                image_path=image_path, image_paths=image_paths,
+                video_url=video_url, video_urls=video_urls,
+                video_path=video_path, video_paths=video_paths,
+                audio_url=audio_url, audio_urls=audio_urls,
+                audio_path=audio_path, audio_paths=audio_paths,
+                messages=messages,
+                post_kwargs=post_kwargs
+            )
+            post_result = asyncio.run(self.run(**post_kwargs))
+        except openai.BadRequestError as e:
+            if 'exceeding the limit of 30000' in e.message or 'timeout' in e.message:
+                post_kwargs = self.make_post_kwargs(
+                    prompt=prompt,
+                    image_url=image_url, image_urls=image_urls,
+                    image_path=image_path, image_paths=image_paths,
+                    video_url=video_url, video_urls=video_urls,
+                    video_path=video_path, video_paths=video_paths,
+                    audio_url=audio_url, audio_urls=audio_urls,
+                    audio_path=audio_path, audio_paths=audio_paths,
+                    messages=messages,
+                    force_convert_image_url=True,
+                    post_kwargs=post_kwargs
+                )
+                post_result = asyncio.run(self.run(**post_kwargs))
+            else:
+                raise e
         t2 = time.time()
 
         collection = self.collect(post_kwargs, post_result, t1, t2)
@@ -415,13 +590,8 @@ class MultimodalClient(skeletons.RetryModule):
         )
 
 
-class Text2ImageClient(skeletons.RetryModule):
-    model: str
-    client_kwargs: dict = {}
-
+class Text2ImageClient(BaseClient):
     max_input_length = None
-
-    err_type = (ConnectionError, openai.APIConnectionError, exceptions.LLMParseException)
 
     @property
     def client(self):
@@ -451,12 +621,18 @@ class Text2ImageClient(skeletons.RetryModule):
 
         return dict(
             model=self.model,
-            prompt=post_kwargs['prompt'],
-            content=content,
-            revised_prompt=revised_prompt,
-            total_tokens=total_tokens,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
+            inputs=dict(
+                prompt=post_kwargs['prompt'],
+            ),
+            outputs=dict(
+                content=content,
+                revised_prompt=revised_prompt,
+            ),
+            usages=dict(
+                total_tokens=total_tokens,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+            ),
             duration=t2 - t1
         )
 
@@ -477,13 +653,8 @@ class Text2ImageClient(skeletons.RetryModule):
         )
 
 
-class Image2ImageClient(skeletons.RetryModule):
-    model: str
-    client_kwargs: dict = {}
-
+class Image2ImageClient(BaseClient):
     max_input_length = None
-
-    err_type = (ConnectionError, openai.APIConnectionError, exceptions.LLMParseException)
 
     @property
     def client(self):
@@ -521,7 +692,7 @@ class Image2ImageClient(skeletons.RetryModule):
 
             mime = response.headers.get('Content-Type', '').split(';', 1)[0].lower()
             if mime not in supported_mimes:
-                raise ValueError(f'Unsupported image Content-Type: {mime or "missing"}')
+                mime = 'image/jpeg'
 
             name = Path(urlsplit(source).path).name
             if not name or Path(name).suffix.lower() not in ('.jpg', '.jpeg', '.png', '.webp'):
@@ -560,12 +731,19 @@ class Image2ImageClient(skeletons.RetryModule):
 
         return dict(
             model=self.model,
-            prompt=post_kwargs['prompt'],
-            content=content,
-            revised_prompt=revised_prompt,
-            total_tokens=total_tokens,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
+            inputs=dict(
+                prompt=post_kwargs['prompt'],
+                images=[image[0] for image in post_kwargs['image']],
+            ),
+            outputs=dict(
+                content=content,
+                revised_prompt=revised_prompt,
+            ),
+            usages=dict(
+                total_tokens=total_tokens,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+            ),
             duration=t2 - t1
         )
 
@@ -593,7 +771,7 @@ class Image2ImageClient(skeletons.RetryModule):
         )
 
 
-class Volcengine(ChatClient):
+class VolcengineChatClient(ChatClient):
     client_kwargs = dict(
         api_key=os.getenv('VOL_API_KEY', ""),
         base_url="https://ark.cn-beijing.volces.com/api/v3",

@@ -1,6 +1,8 @@
 from workflows import exceptions, skeletons, callbacks
 from pathlib import Path
 from utils import converter, os_lib
+import os
+import requests
 import time
 
 
@@ -58,14 +60,19 @@ class Image2ImageClient(skeletons.RetryModule):
         prompt_tokens = usage.get('input_tokens', 0)
         completion_tokens = usage.get('output_tokens', 0)
         total_tokens = usage.get('total_tokens', prompt_tokens + completion_tokens)
+        content = post_result.output.choices[0].message.content
 
         return dict(
             model=self.model,
-            messages=post_kwargs['messages'],
-            content=post_result.output,
-            total_tokens=total_tokens,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
+            inputs=post_kwargs['messages'],
+            outputs=dict(
+                content=content,
+            ),
+            usages=dict(
+                total_tokens=total_tokens,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+            ),
             duration=t2 - t1
         )
 
@@ -82,7 +89,7 @@ class Image2ImageClient(skeletons.RetryModule):
         return dict(
             post_result=post_result,
             collection=collection,
-            content=post_result.output
+            content=collection['outputs']['content']
         )
 
 
@@ -92,6 +99,7 @@ class VideoGenerateClient(skeletons.RetryModule):
     ``VideoSynthesis.call`` submits the asynchronous task and polls it until the
     task reaches a terminal state, so :meth:`request` returns the final video
     URL rather than a task handle.
+    docs: https://docs.bailian.console.aliyun.com/zh/model-studio/wan3-video-generation-api-reference
     """
 
     model: str
@@ -210,6 +218,10 @@ class VideoGenerateClient(skeletons.RetryModule):
             raise exceptions.LLMProcessException(
                 message=f'Bailian video generation failed ({status_code}, {code}): {message}'
             )
+        if post_result.output.task_status == 'FAILED':
+            raise exceptions.LLMProcessException(
+                message=f'Bailian video generation failed: {post_result.output.message}'
+            )
         return post_result
 
     @staticmethod
@@ -227,10 +239,19 @@ class VideoGenerateClient(skeletons.RetryModule):
 
         return dict(
             model=self.model,
-            prompt=post_kwargs.get('prompt'),
-            media=post_kwargs.get('media', []),
-            content=video_url,
-            usage=usage,
+            inputs=dict(
+                prompt=post_kwargs.get('prompt'),
+                media=post_kwargs.get('media', []),
+            ),
+            outputs=dict(
+                content=video_url,
+            ),
+            usages=dict(
+                video_count=usage.video_count,
+                output_video_duration=usage.output_video_duration,
+                input_video_duration=usage.input_video_duration,
+                duration=usage.duration
+            ),
             duration=t2 - t1,
         )
 
@@ -270,7 +291,198 @@ class VideoGenerateClient(skeletons.RetryModule):
         return dict(
             post_result=post_result,
             collection=collection,
-            content=collection['content'],
+            content=collection['outputs']['content'],
+        )
+
+
+class AudioGenerateClient(skeletons.RetryModule):
+    """
+    docs: https://docs.bailian.console.aliyun.com/zh/model-studio/audio-generation-api
+    """
+
+    model: str
+    client_kwargs: dict = {}
+
+    err_type = (
+        ConnectionError,
+        requests.ConnectionError,
+        requests.Timeout,
+        exceptions.LLMParseException,
+    )
+
+    @property
+    def client(self):
+        return requests
+
+    @staticmethod
+    def _as_list(value):
+        if value is None:
+            return []
+        if isinstance(value, (str, Path)):
+            return [value]
+        return list(value)
+
+    @staticmethod
+    def _audio_data(path):
+        path = Path(path).expanduser()
+        if not path.is_file():
+            raise FileNotFoundError(f'Reference audio file not found: {path}')
+
+        mime_type = {
+            '.wav': 'audio/wav',
+            '.mp3': 'audio/mpeg',
+            '.ogg': 'audio/ogg',
+            '.opus': 'audio/ogg',
+        }.get(path.suffix.lower())
+        if mime_type is None:
+            raise ValueError(f'Unsupported reference audio format: {path.suffix}')
+
+        base64_audio = converter.DataConvert.bytes_to_base64(
+            os_lib.loader.load_bytes(path)
+        )
+        return f'data:{mime_type};base64,{base64_audio}'
+
+    def make_post_kwargs(
+            self, text_prompt=None,
+            reference_audio_url=None, reference_audio_path=None,
+            reference_audio_urls=None, reference_audio_paths=None,
+            post_kwargs=None
+    ):
+        if not isinstance(text_prompt, str) or not text_prompt.strip():
+            raise ValueError('`text_prompt` must be a non-empty string.')
+        if len(text_prompt) > 3000:
+            raise ValueError('`text_prompt` must not exceed 3000 characters.')
+
+        references = []
+        urls = self._as_list(reference_audio_url)
+        urls += self._as_list(reference_audio_urls)
+        paths = self._as_list(reference_audio_path)
+        paths += self._as_list(reference_audio_paths)
+
+        references.extend({'audio_url': str(url)} for url in urls)
+        references.extend({'audio_data': self._audio_data(path)} for path in paths)
+        if len(references) > 3:
+            raise ValueError(f'At most 3 reference audio clips are supported, got {len(references)}.')
+
+        input_data = dict(post_kwargs or {})
+        input_data['text_prompt'] = text_prompt
+        if references:
+            input_data['references'] = references
+
+        return {'model': self.model, 'input': input_data}
+
+    def _endpoint(self):
+        endpoint = self.client_kwargs.get('endpoint')
+        if endpoint:
+            return endpoint
+
+        base_url = self.client_kwargs.get('base_url')
+        if base_url:
+            base_url = base_url.rstrip('/')
+            endpoint_path = '/api/v1/services/audio/tts/SpeechSynthesizer'
+            if base_url.endswith(endpoint_path):
+                return base_url
+            for suffix in ('/compatible-mode/v1', '/api/v1'):
+                if base_url.endswith(suffix):
+                    base_url = base_url[:-len(suffix)]
+                    break
+            return f'{base_url}{endpoint_path}'
+
+        workspace_id = (
+            self.client_kwargs.get('workspace_id')
+            or self.client_kwargs.get('workspace')
+            or os.getenv('SFM_WORKSPACE_ID')
+        )
+        if not workspace_id:
+            raise ValueError(
+                'Configure `endpoint`, `base_url`, `workspace_id`, or the '
+                '`SFM_WORKSPACE_ID` environment variable.'
+            )
+
+        region = self.client_kwargs.get('region', 'cn-beijing')
+        return (
+            f'https://{workspace_id}.{region}.maas.aliyuncs.com'
+            '/api/v1/services/audio/tts/SpeechSynthesizer'
+        )
+
+    def run(self, **post_kwargs):
+        api_key = self.client_kwargs.get('api_key') or os.getenv('DASHSCOPE_API_KEY')
+        if not api_key:
+            raise ValueError(
+                'Configure `api_key` or the `DASHSCOPE_API_KEY` environment variable.'
+            )
+
+        response = self.client.post(
+            self._endpoint(),
+            headers={
+                'Authorization': f'Bearer {api_key}',
+                'Content-Type': 'application/json',
+            },
+            json=post_kwargs,
+            timeout=self.client_kwargs.get('timeout', 300),
+        )
+        try:
+            result = response.json()
+        except ValueError as e:
+            raise exceptions.LLMParseException(
+                llm_result=response.text,
+                reason='Bailian audio generation returned invalid JSON.'
+            ) from e
+
+        if not response.ok or result.get('code'):
+            raise exceptions.LLMProcessException(
+                message=(
+                    f'Bailian audio generation failed '
+                    f'({response.status_code}, {result.get("code")}): '
+                    f'{result.get("message")}'
+                )
+            )
+        return result
+
+    def collect(self, post_kwargs, post_result, t1, t2):
+        output = post_result.get('output') or {}
+        audio = output.get('audio') or {}
+        usage = post_result.get('usage') or {}
+
+        return dict(
+            model=self.model,
+            inputs=dict(
+                text_prompt=post_kwargs['input']['text_prompt'],
+                references=post_kwargs['input'].get('references', []),
+            ),
+            outputs=dict(
+                content=audio.get('url', ''),
+                audio=audio,
+                finish_reason=output.get('finish_reason'),
+                request_id=post_result.get('request_id'),
+            ),
+            usages=usage,
+            duration=t2 - t1,
+        )
+
+    def request(
+            self, text_prompt=None,
+            reference_audio_url=None, reference_audio_path=None,
+            reference_audio_urls=None, reference_audio_paths=None,
+            **post_kwargs
+    ):
+        t1 = time.time()
+        request_kwargs = self.make_post_kwargs(
+            text_prompt=text_prompt,
+            reference_audio_url=reference_audio_url,
+            reference_audio_path=reference_audio_path,
+            reference_audio_urls=reference_audio_urls,
+            reference_audio_paths=reference_audio_paths,
+            post_kwargs=post_kwargs,
+        )
+        post_result = self.run(**request_kwargs)
+        t2 = time.time()
+
+        collection = self.collect(request_kwargs, post_result, t1, t2)
+        return dict(
+            post_result=post_result,
+            collection=collection,
+            content=collection['outputs']['content'],
         )
 
 
@@ -359,17 +571,20 @@ class DecisionClient(skeletons.RetryModule):
 
         return dict(
             model=getattr(post_result, 'model', None) or self.model,
-            state=post_kwargs['state'],
-            questions={
-                question_id: self._dump(question)
-                for question_id, question in post_kwargs['questions'].items()
-            },
-            content=answers,
-            answers=answers,
-            usage=usage,
-            input_tokens=usage.get('input_tokens', 0),
-            latency_ms=getattr(post_result, 'latency_ms', None),
-            request_id=getattr(post_result, 'request_id', None),
+            inputs=dict(
+                state=post_kwargs['state'],
+                questions={
+                    question_id: self._dump(question)
+                    for question_id, question in post_kwargs['questions'].items()
+                },
+            ),
+            outputs=dict(
+                content=answers,
+                answers=answers,
+                latency_ms=getattr(post_result, 'latency_ms', None),
+                request_id=getattr(post_result, 'request_id', None),
+            ),
+            usages=usage,
             duration=t2 - t1,
         )
 
@@ -387,5 +602,5 @@ class DecisionClient(skeletons.RetryModule):
         return dict(
             post_result=post_result,
             collection=collection,
-            content=collection['content'],
+            content=collection['outputs']['content'],
         )

@@ -8,13 +8,13 @@ class BaseLogPipeline(skeletons.Pipeline):
     err_response = template.BaseErrResponse
 
     def __init__(self, *modules, **kwargs):
+        kwargs.setdefault('success_callbacks', []).append(_callbacks.TimeLoggerCallback())
+        kwargs.setdefault('failure_callbacks', []).append(_callbacks.StdErrCallback())
         super().__init__(
             *modules,
             **kwargs
         )
         self.ignore_errors = True
-        self.callback_wrapper.register_success_callback(_callbacks.TimeLoggerCallback())
-        self.callback_wrapper.register_failure_callback(_callbacks.StdErrCallback())
         self.callback_wrapper.parse_exception = self.parse_exception
 
     def parse_exception(self, e, obj, *args, task_id=None, **kwargs) -> dict:
@@ -53,7 +53,7 @@ class BaseModelWithoutDb(BaseLogPipeline, BaseTaskPipeline):
     pass
 
 
-class BaseModelWithMysqlDb(BaseLogPipeline, BaseTaskPipeline, db.MysqlDbModule):
+class BaseModelWithSqlDb(BaseLogPipeline, BaseTaskPipeline, db.SqlDbModule):
     """
     Attention:
         there is no error db callback module, if required, pls register by yourself or register in the module of the pipeline

@@ -6,13 +6,14 @@ from typing import Optional, List
 
 from tqdm import tqdm
 
-from utils import log_utils, os_lib
+from utils import log_utils, os_lib, cacher
 
 
 class Module:
-    def __init__(self, **kwargs):
+    def __init__(self, logger=None, **kwargs):
         self.name = type(self).__name__
         self.__dict__.update(kwargs)
+        self.logger = log_utils.get_logger(logger)
 
     def __call__(self, obj, **kwargs):
         self.on_process(obj, **kwargs)
@@ -28,44 +29,6 @@ class Module:
 
     def __repr__(self):
         return self.name
-
-
-class FakeCallbackWrapper:
-    ignore_errors = False
-
-    def __init__(self, **kwargs):
-        pass
-
-    def gen_kwargs(self, obj, **kwargs):
-        return {}
-
-    def process_wrap(self, func, **kwargs):
-        return func
-
-    def on_process_start_end_wrap(self, func, **kwargs):
-        return func
-
-    def on_process_start_wrap(self, func, **kwargs):
-        return func
-
-    def on_process_wrap(self, func, **kwargs):
-        return func
-
-    def on_process_end_wrap(self, func, **kwargs):
-        return func
-
-    def on_process_start(self, func, obj, **kwargs):
-        return func(obj, **kwargs)
-
-    def on_process(self, func, obj, return_exceptions_flag=False, **kwargs):
-        obj = func(obj, **kwargs)
-        if return_exceptions_flag:
-            return obj, False
-        else:
-            return obj
-
-    def on_process_end(self, func, obj, **kwargs):
-        return func(obj, **kwargs)
 
 
 class CallbackWrapper:
@@ -259,6 +222,41 @@ class CallbackWrapper:
         return obj
 
 
+class FakeCallbackWrapper(CallbackWrapper):
+    ignore_errors = False
+
+    def gen_kwargs(self, obj, **kwargs):
+        return {}
+
+    def process_wrap(self, func, **kwargs):
+        return func
+
+    def on_process_start_end_wrap(self, func, **kwargs):
+        return func
+
+    def on_process_start_wrap(self, func, **kwargs):
+        return func
+
+    def on_process_wrap(self, func, **kwargs):
+        return func
+
+    def on_process_end_wrap(self, func, **kwargs):
+        return func
+
+    def on_process_start(self, func, obj, **kwargs):
+        return func(obj, **kwargs)
+
+    def on_process(self, func, obj, return_exceptions_flag=False, **kwargs):
+        obj = func(obj, **kwargs)
+        if return_exceptions_flag:
+            return obj, False
+        else:
+            return obj
+
+    def on_process_end(self, func, obj, **kwargs):
+        return func(obj, **kwargs)
+
+
 class StdOutCallback(Module):
     def __init__(self, logger=None):
         super().__init__()
@@ -309,10 +307,7 @@ class TqdmVisCallback(Module):
 
 
 class TimeLoggerCallback(Module):
-    def __init__(self, logger=None, fmt='Takes {time:.2f} s', **kwargs):
-        super().__init__(**kwargs)
-        self.logger = log_utils.get_logger(logger)
-        self.fmt = fmt
+    fmt = 'Takes {time:.2f} s'
 
     def on_process_start(self, obj, callback_status={}, **kwargs) -> None:
         callback_status[self.name] = time.time()
@@ -333,7 +328,7 @@ class FileCacherCallback(Module):
             **cacher_kwargs
     ):
         super().__init__()
-        self.cacher = os_lib.FileCacher(save_dir, **cacher_kwargs)
+        self.cacher = cacher.FileCacher(save_dir, **cacher_kwargs)
         self.cache_inputs = cache_inputs
         self.cache_outputs = cache_outputs
         self.save_input_keys = save_input_keys

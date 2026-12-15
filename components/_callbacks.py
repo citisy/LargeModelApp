@@ -1,11 +1,13 @@
 import os
 import time
+import json
+import logging
 
 import requests
 
 from workflows import skeletons, callbacks, exceptions
 from . import db, template
-from utils import op_utils, os_lib
+from utils import op_utils, cacher
 
 make_function_fn = op_utils.RegisterTables()
 
@@ -22,11 +24,11 @@ class TimeDbCacheCallback(callbacks.TimeLoggerCallback):
     cache_key: str
     db_filter_mapping = {'id': 'id'}  # (mysql_key, obj_key)
 
-    def __init__(self, mysql_table, **kwargs):
+    def __init__(self, sql_table, **kwargs):
         fmt = '{module_name}[{task_id}] takes {time:.2f} s!'
         super().__init__(fmt=fmt, **kwargs)
-        self.cacher = db.MysqlDbModule(
-            mysql_table=mysql_table
+        self.cacher = db.SqlDbModule(
+            sql_table=sql_table
         ).cacher
 
     def on_process_end(self, obj, callback_status={}, **kwargs) -> None:
@@ -110,6 +112,7 @@ class ProcessCallbackModule(skeletons.Module):
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
+        self.add_callback()
 
         general_kwargs = dict(
             status_code_key=self.status_code_key,
@@ -132,6 +135,7 @@ class ProcessCallbackModule(skeletons.Module):
             self.callback_wrapper.register_failure_callback(make_function_fn.get(self.err_callback_type)(
                 err_cacher_keys=self.err_cacher_keys,
                 error_code=self.error_code,
+                **general_kwargs,
             ))
 
     def make_general_kwargs(self) -> dict:
@@ -263,20 +267,14 @@ class UrlCallbackPipeline(skeletons.Pipeline, UrlCallbackModule):
 class SqlCallback(ProcessCallback):
     cacher_type: str = 'MySqlCacher'
 
-    cacher_kwargs = dict(
-        host=os.getenv('MYSQL_HOST', '127.0.0.1'),
-        port=int(os.getenv('MYSQL_PORT', '3306')),
-        user=os.getenv('MYSQL_USER', ''),
-        pwd=os.getenv('MYSQL_PWD', ''),
-        db=os.getenv('MYSQL_DB', ''),
-    )
+    cacher_kwargs = dict()
     sql_table: str = ''
 
     filter_mapping: dict = {'id': 'id'}
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        self.cacher = os_lib.make_function_fn.get(self.cacher_type, 'FakeCacher')(
+        self.cacher: cacher.MySqlCacher = cacher.make_function_fn.get(self.cacher_type, 'FakeCacher')(
             table=self.sql_table,
             **self.cacher_kwargs
         )
@@ -301,17 +299,26 @@ class SqlSuccessCallback(SqlCallback, ProcessSuccessCallback):
         self.add_data(data, self.global_cacher_keys, self.__dict__)
         self.add_data(data, self.global_cacher_keys, kwargs)
 
-        cache_kwargs = dict(
-            allow_duplicates=self.allow_duplicates
-        )
+        filter_kwargs = dict()
         for database_key, obj_key in self.filter_mapping.items():
             if obj_key in obj:
-                cache_kwargs[database_key] = obj[obj_key]
+                filter_kwargs[database_key] = obj[obj_key]
+            elif obj_key in callback_status.get(self.name, {}):
+                filter_kwargs[database_key] = callback_status[self.name][obj_key]
+            elif obj_key in kwargs:
+                filter_kwargs[database_key] = kwargs[obj_key]
+
+        assert len(filter_kwargs) == 0 or len(filter_kwargs) == len(self.filter_mapping), 'filter_kwargs must be equaled to filter_mapping'
+
+        cache_kwargs = dict(
+            allow_duplicates=self.allow_duplicates,
+            **filter_kwargs
+        )
 
         if data:
             last_id = self.cacher.cache_one(data, **cache_kwargs)
 
-            if not self.allow_duplicates:
+            if not self.allow_duplicates and not filter_kwargs:
                 for database_key, obj_key in self.filter_mapping.items():
                     if obj_key not in obj:
                         assert len(self.filter_mapping) == 1, 'filter_mapping must have only one key-value pair when allow_duplicates=False and filter_key not in obj'
@@ -360,7 +367,7 @@ class SqlErrCallback(SqlCallback, ProcessErrCallback):
         if self.status_msg_key:
             if isinstance(parse_obj, dict):
                 error_msg = parse_obj.get('message', str(e))
-            elif hasattr(parse_obj, 'message'):
+            elif isinstance(parse_obj, exceptions._BaseException):
                 error_msg = parse_obj.message
             else:
                 error_msg = f'{type(e).__name__}: {e}'
@@ -416,9 +423,56 @@ class SqlCallbackModule(ProcessCallbackModule):
 
     def gen_kwargs(self, obj, **kwargs):
         kwargs = super().gen_kwargs(obj, **kwargs)
-        kwargs['callback_status']['SqlErrCallback'] = kwargs['callback_status']['SqlSuccessCallback']
+        kwargs['callback_status'][self.err_callback_type] = kwargs['callback_status'][self.success_callback_type]
         return kwargs
 
 
 class SqlCallbackPipeline(skeletons.Pipeline, SqlCallbackModule):
     pass
+
+
+@make_function_fn.add_register()
+class DingTalkErrCallback(callbacks.Module):
+    """企业应用机器人群错误通知；配置可通过构造参数或环境变量传入。"""
+
+    client_id = os.getenv('DINGTALK_CLIENT_ID', '')
+    client_secret = os.getenv('DINGTALK_CLIENT_SECRET', '')
+    open_conversation_id = os.getenv('DINGTALK_OPEN_CONVERSATION_ID', '')
+    robot_code = os.getenv('DINGTALK_ROBOT_CODE')
+    timeout = 10
+    msg_fmt = '{module_name}[{task_id}] 执行失败\n{err_name}: {e}'
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.robot_code = self.robot_code or self.client_id
+
+    def send_error(self, content: str) -> None:
+        """发送文本；调用失败抛出异常，由错误回调隔离通知故障。"""
+        if not all((self.client_id, self.client_secret, self.open_conversation_id)):
+            raise ValueError('Missing DingTalk client or conversation configuration')
+        response = requests.post(
+            'https://api.dingtalk.com/v1.0/oauth2/accessToken',
+            json={'appKey': self.client_id, 'appSecret': self.client_secret},
+            timeout=self.timeout,
+        )
+        response.raise_for_status()
+        token = response.json()['accessToken']
+        response = requests.post(
+            'https://api.dingtalk.com/v1.0/robot/groupMessages/send',
+            headers={'x-acs-dingtalk-access-token': token},
+            json={
+                'robotCode': self.robot_code,
+                'openConversationId': self.open_conversation_id,
+                'msgKey': 'sampleText',
+                'msgParam': json.dumps({'content': content}, ensure_ascii=False),
+            },
+            timeout=self.timeout,
+        )
+        response.raise_for_status()
+        result = response.json()
+        if result.get('code') or result.get('errcode'):
+            raise RuntimeError('DingTalk rejected robot message')
+
+    def on_process(self, obj, e=None, module_name=None, **kwargs) -> None:
+        content = self.msg_fmt.format(module_name=module_name, task_id=obj.get('task_id'), err_name=type(e).__name__, e=e)
+        self.send_error(content)

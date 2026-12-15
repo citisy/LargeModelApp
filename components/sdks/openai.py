@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import json
 import os
 import time
@@ -10,7 +11,7 @@ import cv2
 import openai
 import requests
 
-from utils import converter, os_lib
+from utils import converter, os_lib, configs
 from workflows import exceptions, skeletons
 
 
@@ -28,6 +29,9 @@ class BaseClient(skeletons.RetryModule):
         requests.exceptions.ConnectionError
     )
 
+    # auto: infer from base_url; may be explicitly set to "openai" or "qwen"
+    multimodal_protocol = 'auto'
+
     @property
     def client(self):
         raise NotImplementedError
@@ -43,6 +47,28 @@ class BaseClient(skeletons.RetryModule):
 
     def collect(self, *args, **kwargs):
         raise NotImplementedError
+
+    @property
+    def resolved_multimodal_protocol(self):
+        if self.multimodal_protocol in {'openai', 'qwen'}:
+            return self.multimodal_protocol
+        if self.multimodal_protocol != 'auto':
+            raise ValueError(
+                'multimodal_protocol must be "auto", "openai", or "qwen"'
+            )
+
+        base_url = str(
+            self.client_kwargs.get('base_url')
+            or os.getenv('OPENAI_BASE_URL', '')
+        ).lower()
+        qwen_hosts = ('aliyuncs.com', 'aliyun.com', 'dashscope')
+        vol_hosts = ('volces.com', 'vol.ai')
+        if any(host in base_url for host in qwen_hosts):
+            return 'qwen'
+        elif any(host in base_url for host in vol_hosts):
+            return 'vol'
+        else:
+            return 'openai'
 
 
 class ChatClient(BaseClient):
@@ -92,16 +118,25 @@ class ChatClient(BaseClient):
         )
 
         if self.disable_thinking:
-            post_kwargs.setdefault(
-                'extra_body',
-                dict(
-                    thinking={
-                        "type": "disabled"
-                    },
-                    chat_template_kwargs={"enable_thinking": False},
-                    enable_thinking=False
+            if self.resolved_multimodal_protocol == 'openai':
+                # openai model can't disable thinking, so we set it to low effort
+                post_kwargs.setdefault(
+                    'extra_body',
+                    dict(
+                        reasoning={"effort": "low"}
+                    )
                 )
-            )
+            else:
+                post_kwargs.setdefault(
+                    'extra_body',
+                    dict(
+                        thinking={
+                            "type": "disabled"
+                        },
+                        chat_template_kwargs={"enable_thinking": False},
+                        enable_thinking=False
+                    )
+                )
 
         return post_kwargs
 
@@ -121,10 +156,7 @@ class ChatClient(BaseClient):
         reasoning_content = message.model_extra.get('reasoning_content', '')
 
         usage = post_result.usage
-        completion_tokens = usage.completion_tokens
-        prompt_tokens = usage.prompt_tokens
-        total_tokens = usage.total_tokens
-        reasoning_tokens = usage.completion_tokens_details.reasoning_tokens if usage.completion_tokens_details else 0
+        usages = configs.ConfigObjParse.collapse_dict(post_result.usage.dict()) if usage else {}
 
         return dict(
             model=self.model,
@@ -133,12 +165,7 @@ class ChatClient(BaseClient):
                 content=content,
                 reasoning_content=reasoning_content,
             ),
-            usages=dict(
-                total_tokens=total_tokens,
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-                reasoning_tokens=reasoning_tokens,
-            ),
+            usages=usages,
             duration=t2 - t1
         )
 
@@ -180,7 +207,8 @@ class ChatClient(BaseClient):
 
 class ResponseClient(BaseClient):
     max_input_length = None
-    disable_thinking = False
+
+    # disable_thinking = False
 
     @property
     def client(self):
@@ -190,6 +218,8 @@ class ResponseClient(BaseClient):
     def make_post_kwargs(self, sys=None, user=None, messages=None, post_kwargs=dict()):
         if messages is None:
             messages = []
+
+        messages = copy.deepcopy(messages)
         if sys is not None:
             messages.append({"role": "system", "content": sys})
         if user is not None:
@@ -221,11 +251,11 @@ class ResponseClient(BaseClient):
     def collect(self, post_kwargs, post_result, t1, t2):
         content = post_result.output_text or ''
         usage = post_result.usage
-        prompt_tokens = getattr(usage, 'input_tokens', 0) if usage else 0
-        completion_tokens = getattr(usage, 'output_tokens', 0) if usage else 0
-        total_tokens = getattr(usage, 'total_tokens', 0) if usage else 0
-        output_details = getattr(usage, 'output_tokens_details', None) if usage else None
-        reasoning_tokens = getattr(output_details, 'reasoning_tokens', 0) if output_details else 0
+        if usage:
+            usages = configs.ConfigObjParse.collapse_dict(post_result.usage.dict())
+            usages['input_tokens_details.raw_tokens'] = usages['input_tokens'] - usages['input_tokens_details.cached_tokens'] - usages['input_tokens_details.cache_write_tokens']
+        else:
+            usages = {}
 
         return dict(
             model=self.model,
@@ -233,12 +263,7 @@ class ResponseClient(BaseClient):
             outputs=dict(
                 content=content,
             ),
-            usages=dict(
-                total_tokens=total_tokens,
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-                reasoning_tokens=reasoning_tokens,
-            ),
+            usages=usages,
             duration=t2 - t1
         )
 
@@ -271,9 +296,6 @@ class ResponseClient(BaseClient):
 
 
 class MultimodalClient(BaseClient):
-    # auto: infer from base_url; may be explicitly set to "openai" or "qwen"
-    multimodal_protocol = 'auto'
-
     max_image_size: int | List[int] = None  # (w, h)
 
     disable_thinking = False
@@ -392,16 +414,25 @@ class MultimodalClient(BaseClient):
             )
 
         if self.disable_thinking:
-            post_kwargs.setdefault(
-                'extra_body',
-                dict(
-                    thinking={
-                        "type": "disabled"
-                    },
-                    chat_template_kwargs={"enable_thinking": False},
-                    enable_thinking=False
+            if self.resolved_multimodal_protocol == 'openai':
+                # openai model can't disable thinking, so we set it to low effort
+                post_kwargs.setdefault(
+                    'extra_body',
+                    dict(
+                        reasoning={"effort": "low"}
+                    )
                 )
-            )
+            else:
+                post_kwargs.setdefault(
+                    'extra_body',
+                    dict(
+                        thinking={
+                            "type": "disabled"
+                        },
+                        chat_template_kwargs={"enable_thinking": False},
+                        enable_thinking=False
+                    )
+                )
 
         post_kwargs.update(
             model=self.model,
@@ -409,22 +440,6 @@ class MultimodalClient(BaseClient):
         )
 
         return post_kwargs
-
-    @property
-    def resolved_multimodal_protocol(self):
-        if self.multimodal_protocol in {'openai', 'qwen'}:
-            return self.multimodal_protocol
-        if self.multimodal_protocol != 'auto':
-            raise ValueError(
-                'multimodal_protocol must be "auto", "openai", or "qwen"'
-            )
-
-        base_url = str(
-            self.client_kwargs.get('base_url')
-            or os.getenv('OPENAI_BASE_URL', '')
-        ).lower()
-        qwen_hosts = ('aliyuncs.com', 'aliyun.com', 'dashscope')
-        return 'qwen' if any(host in base_url for host in qwen_hosts) else 'openai'
 
     @staticmethod
     def parse_audio_format(path_or_url):
@@ -516,24 +531,30 @@ class MultimodalClient(BaseClient):
     def collect(self, post_kwargs, post_result, t1, t2):
         content = post_result.output_text or ''
         usage = post_result.usage
-        prompt_tokens = getattr(usage, 'input_tokens', 0) if usage else 0
-        completion_tokens = getattr(usage, 'output_tokens', 0) if usage else 0
-        total_tokens = getattr(usage, 'total_tokens', 0) if usage else 0
-        output_details = getattr(usage, 'output_tokens_details', None) if usage else None
-        reasoning_tokens = getattr(output_details, 'reasoning_tokens', 0) if output_details else 0
+        if usage:
+            usages = configs.ConfigObjParse.collapse_dict(post_result.usage.dict())
+
+            if usages['input_tokens'] < 32000:
+                usages['input_tokens_details.32k_token'] = usages['input_tokens']
+                usages['output_tokens_details.32k_token'] = usages['output_tokens']
+            elif usages['input_tokens'] < 256000:
+                usages['input_tokens_details.256k_token'] = usages['input_tokens']
+                usages['output_tokens_details.256k_token'] = usages['output_tokens']
+            elif usages['input_tokens'] < 1_000_000:
+                usages['input_tokens_details.1M_token'] = usages['input_tokens']
+                usages['output_tokens_details.1M_token'] = usages['output_tokens']
+
+        else:
+            usages = {}
+
 
         return dict(
-            model=self.model,
+            model=post_result.model,
             inputs=post_kwargs['input'],
             outputs=dict(
                 content=content,
             ),
-            usages=dict(
-                total_tokens=total_tokens,
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-                reasoning_tokens=reasoning_tokens,
-            ),
+            usages=usages,
             duration=t2 - t1
         )
 
@@ -611,9 +632,7 @@ class Text2ImageClient(BaseClient):
 
     def collect(self, post_kwargs, post_result, t1, t2):
         usage = getattr(post_result, 'usage', None)
-        prompt_tokens = getattr(usage, 'input_tokens', 0) if usage else 0
-        completion_tokens = getattr(usage, 'output_tokens', 0) if usage else 0
-        total_tokens = getattr(usage, 'total_tokens', 0) if usage else 0
+        usages = configs.ConfigObjParse.collapse_dict(post_result.usage.dict()) if usage else {}
 
         first = post_result.data[0] if getattr(post_result, 'data', None) else None
         content = (getattr(first, 'url', '') or '') if first else ''
@@ -628,11 +647,7 @@ class Text2ImageClient(BaseClient):
                 content=content,
                 revised_prompt=revised_prompt,
             ),
-            usages=dict(
-                total_tokens=total_tokens,
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-            ),
+            usages=usages,
             duration=t2 - t1
         )
 
@@ -721,9 +736,7 @@ class Image2ImageClient(BaseClient):
 
     def collect(self, post_kwargs, post_result, t1, t2):
         usage = getattr(post_result, 'usage', None)
-        prompt_tokens = getattr(usage, 'input_tokens', 0) if usage else 0
-        completion_tokens = getattr(usage, 'output_tokens', 0) if usage else 0
-        total_tokens = getattr(usage, 'total_tokens', 0) if usage else 0
+        usages = configs.ConfigObjParse.collapse_dict(post_result.usage.dict()) if usage else {}
 
         first = post_result.data[0] if getattr(post_result, 'data', None) else None
         content = (getattr(first, 'url', '') or '') if first else ''
@@ -739,11 +752,7 @@ class Image2ImageClient(BaseClient):
                 content=content,
                 revised_prompt=revised_prompt,
             ),
-            usages=dict(
-                total_tokens=total_tokens,
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-            ),
+            usages=usages,
             duration=t2 - t1
         )
 
@@ -771,8 +780,27 @@ class Image2ImageClient(BaseClient):
         )
 
 
-class VolcengineChatClient(ChatClient):
+class VolcengineClient(BaseClient):
+    """
+    Usages:
+        class Model(ChatClient, VolcengineClient)
+    """
     client_kwargs = dict(
-        api_key=os.getenv('VOL_API_KEY', ""),
-        base_url="https://ark.cn-beijing.volces.com/api/v3",
+        api_key=os.getenv('VOL_API_KEY'),
+        base_url=os.getenv('VOL_BASE_URL', "https://ark.cn-beijing.volces.com/api/v3"),
     )
+
+    multimodal_protocol = 'vol'
+
+
+class BailianClient(BaseClient):
+    """
+    Usages:
+        class Model(ChatClient, BailianClient)
+    """
+    client_kwargs = dict(
+        api_key=os.getenv('ALI_API_KEY'),
+        base_url=os.getenv('ALI_BASE_URL'),
+    )
+
+    multimodal_protocol = 'qwen'

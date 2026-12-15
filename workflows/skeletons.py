@@ -386,9 +386,9 @@ class RetryModule(Module):
 
     @contextmanager
     def err_context(self, *args, e=None, i=None, **kwargs):
-        msg = '{name}[{task_id}] error occur: "{e}", sleep {wait} seconds, and then retry!'
+        msg = '{name}[{task_id}] error occur: "{err_type}: {e}", sleep {wait} seconds, and then retry!'
         kwargs.setdefault('task_id', None)
-        msg = msg.format(e=e, wait=self.retry_wait, name=self.name, **kwargs)
+        msg = msg.format(err_type=type(e).__name__, e=e, wait=self.retry_wait, name=self.name, **kwargs)
         self.logger.error(msg)
         try:
             yield
@@ -581,29 +581,33 @@ class ModuleList(Module):
         mask_flag[start:end] = [False] * (end - start)
         return mask_flag, is_shoot
 
-    def apply_setting(self, obj, func_name, include=(), exclude=(), recursive=False):
+    def apply_setting(self, obj, func_name, include=(), exclude=(), recursive=False, apply_callbacks=False):
         if self._check(self.name, self, include, exclude):
             setattr(self, func_name, obj)
 
         for name, module in self.modules:
-            if isinstance(module, (Sequential, Pipeline)):
-                if recursive:
-                    module.apply_setting(obj, func_name, include, exclude, recursive)
-            else:
-                if self._check(name, module, include, exclude):
-                    setattr(module, func_name, obj)
+            if self._check(name, module, include, exclude):
+                setattr(module, func_name, obj)
+                if apply_callbacks:
+                    for _, callback in module.callback_wrapper.success_callbacks:
+                        setattr(callback, func_name, obj)
+                    for _, callback in module.callback_wrapper.failure_callbacks:
+                        setattr(callback, func_name, obj)
+
+            if recursive and isinstance(module, (Sequential, Pipeline)):
+                module.apply_setting(obj, func_name, include, exclude, recursive, apply_callbacks)
 
     def logger_(self, logger=None):
-        self.apply_setting(log_utils.get_logger(logger), 'logger')
+        self.apply_setting(log_utils.get_logger(logger), 'logger', recursive=True, apply_callbacks=True)
 
     def ignore_errors_(self, ignore=True):
-        self.apply_setting(ignore, 'ignore_errors')
+        self.apply_setting(ignore, 'ignore_errors', recursive=True, apply_callbacks=True)
 
     def apply_(self, apply=True):
-        self.apply_setting(apply, 'apply')
+        self.apply_setting(apply, 'apply', recursive=True, apply_callbacks=True)
 
     def mask_(self, mask=True):
-        self.apply_setting(mask, 'mask')
+        self.apply_setting(mask, 'mask', recursive=True, apply_callbacks=True)
 
     def __getitem__(self, key):
         module = self.get_module(key)

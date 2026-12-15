@@ -1,12 +1,12 @@
 from workflows import exceptions, skeletons, callbacks
 from pathlib import Path
-from utils import converter, os_lib
+from utils import converter, os_lib, configs
 import os
 import requests
 import time
 
 
-class Image2ImageClient(skeletons.RetryModule):
+class ImageGenerateClient(skeletons.RetryModule):
     model: str
     client_kwargs: dict = {}
 
@@ -16,7 +16,10 @@ class Image2ImageClient(skeletons.RetryModule):
 
     @property
     def client(self):
+        import dashscope  # pip install dashscope
         from dashscope import MultiModalConversation  # pip install dashscope
+
+        dashscope.base_http_api_url = self.client_kwargs.get('base_url')
         return MultiModalConversation
 
     def make_post_kwargs(self, prompt=None, image_path=None, image_paths=None, post_kwargs=dict()):
@@ -45,6 +48,7 @@ class Image2ImageClient(skeletons.RetryModule):
         ]
 
         post_kwargs.update(
+            api_key=self.client_kwargs.get("api_key"),
             model=self.model,
             messages=messages,
         )
@@ -52,14 +56,13 @@ class Image2ImageClient(skeletons.RetryModule):
         return post_kwargs
 
     def run(self, **post_kwargs):
-        return self.client.call(**post_kwargs)
+        post_result = self.client.call(**post_kwargs)
+        if post_result.status_code != 200:
+            raise exceptions.LLMProcessException(message=f"{post_result.status_code} - {post_result.message}")
+        return post_result
 
     def collect(self, post_kwargs, post_result, t1, t2):
-        usage = getattr(post_result, 'usage', None)
-        usage = usage or {}
-        prompt_tokens = usage.get('input_tokens', 0)
-        completion_tokens = usage.get('output_tokens', 0)
-        total_tokens = usage.get('total_tokens', prompt_tokens + completion_tokens)
+        usages = configs.ConfigObjParse.collapse_dict(post_result.usage)
         content = post_result.output.choices[0].message.content
 
         return dict(
@@ -68,11 +71,7 @@ class Image2ImageClient(skeletons.RetryModule):
             outputs=dict(
                 content=content,
             ),
-            usages=dict(
-                total_tokens=total_tokens,
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-            ),
+            usages=usages,
             duration=t2 - t1
         )
 
@@ -234,8 +233,17 @@ class VideoGenerateClient(skeletons.RetryModule):
 
     def collect(self, post_kwargs, post_result, t1, t2):
         output = self._get(post_result, 'output', {})
-        usage = self._get(post_result, 'usage', {})
         video_url = self._get(output, 'video_url', '')
+        usage = post_result.usage
+        usages = {
+            usage['SR']: {
+                'video_count': usage['video_count'],
+                'duration': usage['duration'],
+                'output_video_duration': usage['output_video_duration'],
+                'input_video_duration': usage['input_video_duration'],
+            }
+        }
+        usages = configs.ConfigObjParse.collapse_dict(usages)
 
         return dict(
             model=self.model,
@@ -246,12 +254,7 @@ class VideoGenerateClient(skeletons.RetryModule):
             outputs=dict(
                 content=video_url,
             ),
-            usages=dict(
-                video_count=usage.video_count,
-                output_video_duration=usage.output_video_duration,
-                input_video_duration=usage.input_video_duration,
-                duration=usage.duration
-            ),
+            usages=usages,
             duration=t2 - t1,
         )
 
@@ -389,9 +392,9 @@ class AudioGenerateClient(skeletons.RetryModule):
             return f'{base_url}{endpoint_path}'
 
         workspace_id = (
-            self.client_kwargs.get('workspace_id')
-            or self.client_kwargs.get('workspace')
-            or os.getenv('SFM_WORKSPACE_ID')
+                self.client_kwargs.get('workspace_id')
+                or self.client_kwargs.get('workspace')
+                or os.getenv('SFM_WORKSPACE_ID')
         )
         if not workspace_id:
             raise ValueError(
@@ -442,7 +445,7 @@ class AudioGenerateClient(skeletons.RetryModule):
     def collect(self, post_kwargs, post_result, t1, t2):
         output = post_result.get('output') or {}
         audio = output.get('audio') or {}
-        usage = post_result.get('usage') or {}
+        usages = configs.ConfigObjParse.collapse_dict(post_result['usage'])
 
         return dict(
             model=self.model,
@@ -456,7 +459,7 @@ class AudioGenerateClient(skeletons.RetryModule):
                 finish_reason=output.get('finish_reason'),
                 request_id=post_result.get('request_id'),
             ),
-            usages=usage,
+            usages=usages,
             duration=t2 - t1,
         )
 
@@ -567,7 +570,7 @@ class DecisionClient(skeletons.RetryModule):
             question_id: self._dump(answer)
             for question_id, answer in (getattr(post_result, 'answers', {}) or {}).items()
         }
-        usage = self._dump(getattr(post_result, 'usage', None)) or {}
+        usages = configs.ConfigObjParse.collapse_dict(post_result.usage)
 
         return dict(
             model=getattr(post_result, 'model', None) or self.model,
@@ -584,7 +587,7 @@ class DecisionClient(skeletons.RetryModule):
                 latency_ms=getattr(post_result, 'latency_ms', None),
                 request_id=getattr(post_result, 'request_id', None),
             ),
-            usages=usage,
+            usages=usages,
             duration=t2 - t1,
         )
 

@@ -2,7 +2,7 @@ import os
 
 import oss2
 
-from utils import os_lib, converter
+from utils import cacher, converter
 from workflows import skeletons
 
 
@@ -12,7 +12,7 @@ class CacheImageToFile(skeletons.Module):
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        self.cacher = os_lib.FileCacher(cache_dir=self.save_dir, verbose=False)
+        self.cacher = cacher.FileCacher(cache_dir=self.save_dir, verbose=False)
 
     def on_process(self, obj, task_id=None, counter=0, **kwargs):
         batch_rets = obj['batch_rets']
@@ -28,11 +28,10 @@ class CacheImageToFile(skeletons.Module):
 class CacheToOss(skeletons.RetryModule):
     retry_wait = 5
 
-    access_key_id = os.getenv('OSS_ACCESS_KEY_ID', '')
-    access_key_secret = os.getenv('OSS_ACCESS_KEY_SECRET', '')
-
-    endpoint = os.getenv('OSS_ENDPOINT', '')
-    bucket_name = os.getenv('OSS_BUCKET_NAME', '')
+    access_key_id = os.getenv('OSS_ACCESS_KEY_ID')
+    access_key_secret = os.getenv('OSS_ACCESS_KEY_SECRET')
+    endpoint = os.getenv('OSS_ENDPOINT')
+    bucket_name = os.getenv('OSS_BUCKET_NAME')
 
     expires = 60 * 60 * 24 * 10000
 

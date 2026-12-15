@@ -97,6 +97,11 @@ class TimeOutException(_BaseException):
     code = 501
 
 
+class LimitException(_BaseException):
+    message = 'Processing limit exceeded.'
+    code = 502
+
+
 class OutputKwargsException(_BaseException):
     message = 'Some wrong with output kwargs.'
     code = 510
@@ -178,6 +183,11 @@ class LLMBlockException(_BaseException):
         super().__init__(**kwargs)
         if block_content:
             self.message += f' Blocked words: {block_content}'
+
+
+class LLMOutputDataException(_BaseException):
+    message = 'Some wrong with LLM output data.'
+    code = 5520
 
 
 class LLMParseException(_BaseException):

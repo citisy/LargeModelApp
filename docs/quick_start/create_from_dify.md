@@ -1,16 +1,16 @@
-## 从dify工作流中初始化
+# 从dify工作流中初始化
 
 本例子介绍了怎么使用该项目快速的从dify工作流中部署一条可发布的服务接口，从而实现从前端低代码平台流程设计，到后端服务快速落地的流程。
 
-### dify工作流设计
+## dify工作流设计
 
 ![dify工作流](static/dify_workflow.png)
 
 工作流导出一份`xxx.yml`配置文件
 
-### 基础入门
+## 基础入门
 
-#### 生成一个可运行的model
+### 生成一个可运行的model
 
 ```python
 import json
@@ -52,7 +52,7 @@ model.flow_chat('flow', format='png')
 
 ![xxx工作流流程图](static/flow.png)
 
-#### 生成一条可运行的api接口
+### 生成一条可运行的api接口
 
 部署
 
@@ -86,7 +86,7 @@ if __name__ == '__main__':
     )
 ```
 
-访问
+测试样例：
 
 ```bash
 curl -X 'POST' \
@@ -99,7 +99,7 @@ curl -X 'POST' \
 }'
 ```
 
-返回
+预期响应：
 
 ```json
 {
@@ -113,9 +113,9 @@ curl -X 'POST' \
 ```
 
 
-###  进阶使用
+##  进阶使用
 
-#### 生成一份model文件
+### 生成一份model文件
 
 ```python
 from scripts import dify2module
@@ -126,7 +126,7 @@ gen.to_files('models')
 
 生成的脚本`models/xxx.py`可进行二次开发
 
-#### 服务接口部署
+### 服务接口部署
 
 创建一份接口部署的配置文件`configs/example.yml`
 
@@ -159,7 +159,7 @@ if __name__ == '__main__':
     )
 ```
 
-访问
+测试样例：
 
 ```bash
 curl -X 'POST' \
@@ -172,7 +172,7 @@ curl -X 'POST' \
 }'
 ```
 
-返回
+预期响应：
 
 ```json
 {

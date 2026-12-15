@@ -19,7 +19,7 @@ new_service/
 ├── requirements-dev.txt      # Validation dependencies
 ├── .gitignore
 ├── AGENTS.md                 # Project development boundaries and conventions
-├── readme.md                 # Features, environment, startup, documentation links
+├── README.md                 # Features, environment, startup, documentation links
 ├── configs/
 │   ├── example.yml           # Local API and model configuration
 │   └── release.yml           # Provide and verify when production deployment is needed

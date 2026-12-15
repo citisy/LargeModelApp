@@ -1,0 +1,23 @@
+Global:
+  host: 127.0.0.1
+  port: 8000
+  num_process: 1
+
+Api:
+  /example:
+    /docs:
+      app_func: components.api.add_docs
+      title: Example service
+      version: 1.0.0
+    /process:
+      apply: true
+      method: post
+      add_sync: true
+      add_async: true
+      num_async_worker: 1
+      model_instance: models.process.Model
+      request_template: models.process.Request
+      response_template: models.process.Response
+      async_response_template: models.process.AsyncResponse
+      method_configs:
+        summary: Normalize whitespace in text

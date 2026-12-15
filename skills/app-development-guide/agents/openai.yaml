@@ -1,0 +1,4 @@
+interface:
+  display_name: "Framework Service Development Guide"
+  short_description: "Build services with APIs, data callbacks, and validation"
+  default_prompt: "Use $app-development-guide to create a new service project for my requirements following the shared framework conventions, including file structure, API definitions, business workflows, data callbacks as needed, and validation."

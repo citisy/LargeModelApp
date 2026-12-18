@@ -121,7 +121,7 @@ model = skeletons.Pipeline(
     SummarizeJoke(),
 )
 
-result = model({'topic': '程序员'})
+result = model({'topic': '程序员'})['summary']
 print("最终总结：", result)
 ```
 

@@ -63,4 +63,4 @@ Enabling both synchronous and asynchronous entry points by default does not requ
 
 Validate input boundaries, route assembly, results, and failure paths against [Coding Conventions and Acceptance](references/coding-validation.md). Callbacks can be tested with an in-memory replacement for the cacher to verify invocation timing. Report database and external-system integration testing separately. Record precise reasons for anything that cannot be run; do not present syntax checks as successful integration tests.
 
-Deliver the project structure, configuration instructions, API documentation, and validation findings. End with a commit message; do not create a commit unless the user asks.
+Deliver the project structure, configuration instructions, API documentation, and validation findings. End with a commit message; do not create a commit unless the user asks. Do not edit [README.md](../../README.md) automatically.
